@@ -19,6 +19,8 @@ import xarray as xr
 from pyinterp.geometry import geographic
 from tqdm import tqdm
 
+from OceanOSSE.gridding.vertical_anomaly_taper import apply_vertical_anomaly_taper
+
 logger = logging.getLogger(__name__)
 
 
@@ -303,6 +305,10 @@ class IDWRegridder(Regridder):
                 )
         self._depth_max = kwargs.get("depth_max")
 
+        if kwargs.get("vertical_taper", None) is not None and not isinstance(kwargs.get("vertical_taper"), dict):
+            raise TypeError("``vertical_taper`` must be a dictionary or None.")
+        self._vertical_taper = kwargs.get("vertical_taper")
+
         if kwargs.get("interp_kwargs", None) is not None and not isinstance(kwargs.get("interp_kwargs"), dict):
             raise TypeError("``interp_kwargs`` must be a dictionary or None.")
         self._interp_kwargs = kwargs.get("interp_kwargs")
@@ -381,6 +387,14 @@ class IDWRegridder(Regridder):
                                    "num_threads": 0,
                                    }
 
+        # -- Apply Vertical Anomaly Taper to Profiles -- #
+        if self._vertical_taper is not None:
+            ds_obs = apply_vertical_anomaly_taper(
+                data=ds_obs,
+                variables=self._variables,
+                **self._vertical_taper
+            )
+
         # -- Load Profile Data -- #
         prof_lons = ds_obs["lon"].values
         prof_lats = ds_obs["lat"].values
@@ -410,7 +424,7 @@ class IDWRegridder(Regridder):
             logger.info(f"In Progress: Regridding variable `{var}` using pyinterp.inverse_distance_weighting()")
             shape = (len(times), ds_mdl["lev"].size, ds_mdl["j"].size, ds_mdl["i"].size)
             ds_out[f"{var}_anom_regrid"] = xr.DataArray(
-                np.full(shape, np.nan, dtype=ds_mdl[var].dtype),
+                np.full(shape, 0.0, dtype=ds_mdl[var].dtype),
                 dims=("time", "lev", "j", "i"),
                 coords={
                     "time": times,
@@ -495,6 +509,10 @@ class KrigingRegridder(Regridder):
                 )
         self._depth_max = kwargs.get("depth_max")
 
+        if kwargs.get("vertical_taper", None) is not None and not isinstance(kwargs.get("vertical_taper"), dict):
+            raise TypeError("``vertical_taper`` must be a dictionary or None.")
+        self._vertical_taper = kwargs.get("vertical_taper")
+
         if kwargs.get("interp_kwargs", None) is not None and not isinstance(kwargs.get("interp_kwargs"), dict):
             raise TypeError("``interp_kwargs`` must be a dictionary or None.")
         self._interp_kwargs = kwargs.get("interp_kwargs")
@@ -577,6 +595,14 @@ class KrigingRegridder(Regridder):
                                    "num_threads": 0
                                    }
 
+        # -- Apply Vertical Anomaly Taper to Profiles -- #
+        if self._vertical_taper is not None:
+            ds_obs = apply_vertical_anomaly_taper(
+                data=ds_obs,
+                variables=self._variables,
+                **self._vertical_taper
+            )
+
         # -- Load Profile Data -- #
         prof_lons = ds_obs["lon"].values
         prof_lats = ds_obs["lat"].values
@@ -606,7 +632,7 @@ class KrigingRegridder(Regridder):
             logger.info(f"In Progress: Regridding variable `{var}` using pyinterp.kriging()")
             shape = (len(times), ds_mdl["lev"].size, ds_mdl["j"].size, ds_mdl["i"].size)
             ds_out[f"{var}_anom_regrid"] = xr.DataArray(
-                np.full(shape, np.nan, dtype=ds_mdl[var].dtype),
+                np.full(shape, 0.0, dtype=ds_mdl[var].dtype),
                 dims=("time", "lev", "j", "i"),
                 coords={
                     "time": times,
@@ -616,8 +642,6 @@ class KrigingRegridder(Regridder):
                     },
                 name=f"{var}_anom_regrid",
                 )
-
-            print(ds_out[f"{var}_anom_regrid"])
 
             # Iterate over unique time-steps:
             for n in tqdm(range(len(times)),

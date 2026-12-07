@@ -16,6 +16,7 @@ from typing import Self
 import numpy as np
 import pyinterp
 import xarray as xr
+from pyinterp.geometry import geographic
 from tqdm import tqdm
 
 logger = logging.getLogger(__name__)
@@ -351,7 +352,8 @@ class IDWRegridder(Regridder):
         ds_mdl: xr.Dataset,
         ) -> xr.Dataset:
         """
-        Regrid synthetic ocean observations onto the target grid.
+        Regrid synthetic ocean observations onto the target grid
+        via Inverse Distance Weighted (IDW) interpolation.
 
         Parameters
         ----------
@@ -372,10 +374,11 @@ class IDWRegridder(Regridder):
             raise TypeError("ds_mdl must be an xarray.Dataset.")
 
         if self._interp_kwargs is None:
-            self._interp_kwargs = {"k": None,
-                                   "radius": 2.5,
+            self._interp_kwargs = {"k": 12,
+                                   "p": 2,
+                                   "radius": 300E3, # 300 km
+                                   "boundary_check": None,
                                    "num_threads": 0,
-                                   "boundary_check": "none"
                                    }
 
         # -- Load Profile Data -- #
@@ -404,8 +407,19 @@ class IDWRegridder(Regridder):
 
         # Iterate over each variable to regrid:
         for var in self._variables:
-            logger.info(f"In Progress: Regridding variable `{var}` using pyinterp.inverse_distance_weighting.")
-            ds_out[f"{var}_anom_regrid"] = xr.full_like(ds_mdl[var], fill_value=np.nan)
+            logger.info(f"In Progress: Regridding variable `{var}` using pyinterp.inverse_distance_weighting()")
+            shape = (len(times), ds_mdl["lev"].size, ds_mdl["j"].size, ds_mdl["i"].size)
+            ds_out[f"{var}_anom_regrid"] = xr.DataArray(
+                np.full(shape, np.nan, dtype=ds_mdl[var].dtype),
+                dims=("time", "lev", "j", "i"),
+                coords={
+                    "time": times,
+                    "depth": ds_mdl["depth"],
+                    "lat": ds_mdl["lat"],
+                    "lon": ds_mdl["lon"]
+                    },
+                name=f"{var}_anom_regrid",
+                )
 
             # Iterate over unique time-steps:
             for n in tqdm(range(len(times)),
@@ -424,20 +438,222 @@ class IDWRegridder(Regridder):
                     data = prof_values[var][time_mask, k]
                     nan_mask = ~np.isnan(data)
 
-                    # Define R-tree configured with default WGS-84 geodetic system:
-                    mesh = pyinterp.RTree3D()
+                    # Define R-tree configured with ECEF geodetic system:
+                    mesh = pyinterp.RTree3D(spheroid=geographic.Spheroid())
                     # Add sparse synthetic profiles, excluding NaNs values:
                     mesh.packing(coords[nan_mask, :], data[nan_mask])
 
                     # Perform IDW interpolation onto target ocean model grid:
-                    idw, _ = pyinterp.inverse_distance_weighting(
+                    result, _ = pyinterp.inverse_distance_weighting(
                         mesh,
                         grid_coords,
                         **self._interp_kwargs
                     )
 
-                    ds_out[f"{var}_anom_regrid"].data[n, k, :, :] = idw.reshape(grid_shape)
+                    # Apply land-sea mask to regridded field:
+                    ds_out[f"{var}_anom_regrid"].data[n, k, :, :] = np.where(ds_mdl["mask"][k, :, :],
+                                                                             result.reshape(grid_shape),
+                                                                             np.nan
+                                                                             )
 
-        logger.info(f"Completed: Regridded variable `{var}` using pyinterp.inverse_distance_weighting.")
+        logger.info(f"Completed: Regridded variable `{var}` using pyinterp.inverse_distance_weighting()")
+
+        return ds_out
+
+
+class KrigingRegridder(Regridder):
+    """
+    Kriging Regridder to interpolate sparse synthetic ocean
+    observations onto the original ocean model grid using pyinterp.
+
+    Parameters
+    ----------
+    variables : list of str or None, optional
+        List of variable names to regrid to ocean model grid.
+    kwargs : dict, optional
+        Additional keyword arguments for the KrigingRegridder, including
+        maximum depth to regrid synthetic observations, `depth_max`,
+        and pyinterp-specific interpolation kwargs, `interp_kwargs`.
+    """
+
+    def __init__(
+        self,
+        variables: list[str] | None = None,
+        kwargs: dict | None = None,
+    ) -> None:
+        # -- Initialise Regridder -- #
+        super().__init__(variables=variables, kwargs=kwargs)
+
+        # -- Validate Inputs -- #
+        if kwargs.get("depth_max", None) is None:
+            raise ValueError(
+                "Missing `depth_max` entry in [regridding] table of config .toml file."
+            )
+        if not isinstance(kwargs.get("depth_max"), (int, float)):
+            raise TypeError(
+                "Maximum depth `depth_max` must be a float or int."
+                )
+        self._depth_max = kwargs.get("depth_max")
+
+        if kwargs.get("interp_kwargs", None) is not None and not isinstance(kwargs.get("interp_kwargs"), dict):
+            raise TypeError("``interp_kwargs`` must be a dictionary or None.")
+        self._interp_kwargs = kwargs.get("interp_kwargs")
+
+
+    @classmethod
+    def from_config(cls, config: dict) -> Self:
+        """
+        Construct a Regridder from the from the `[regridding]` table of
+        the .toml configuration file.
+
+        Parameters
+        ----------
+        config : dict
+            Configuration dictionary containing input parameters from .toml
+            configuration file.
+
+        Returns
+        -------
+        Self
+            Initialised Regridder instance.
+        """
+        # -- Validate config dict -- #
+        if not isinstance(config, dict):
+            raise TypeError("config must be a dictionary.")
+
+        # -- Instantiate KrigingRegridder from config dict -- #
+        source = config["inputs"].get("variables", None)
+        if source is None:
+            raise ValueError(
+                "Missing `variables` entry in [inputs] table of config .toml file."
+            )
+        variables = list(source.keys())
+
+        regridder_kwargs = config["regridding"].get("regridder_kwargs", None)
+        if regridder_kwargs is None:
+            logger.info(
+                "Missing `regridder_kwargs` entry in [regridding] table of config .toml file."
+            )
+
+        return cls(variables=variables, kwargs=regridder_kwargs)
+
+    
+    def regrid(
+        self,
+        ds_obs: xr.Dataset,
+        ds_mdl: xr.Dataset,
+        ) -> xr.Dataset:
+        """
+        Regrid synthetic ocean observations onto the target grid
+        via Kriging unstructured interpolation.
+
+        Parameters
+        ----------
+        ds_obs : xarray.Dataset
+            Dataset of synthetic ocean observations.
+        ds_mdl : xarray.Dataset
+            Dataset of time-evolving data on target model grid.
+
+        Returns
+        -------
+        xarray.Dataset
+            Dataset of synthetic observations regridded onto target model grid.
+        """
+        # -- Validate Inputs -- #
+        if not isinstance(ds_obs, xr.Dataset):
+            raise TypeError("ds_obs must be an xarray.Dataset.")
+        if not isinstance(ds_mdl, xr.Dataset):
+            raise TypeError("ds_mdl must be an xarray.Dataset.")
+
+        if self._interp_kwargs is None:
+            self._interp_kwargs = {"k": 20,
+                                   "covariance_model": "matern_32",
+                                   "sigma": 1.0,
+                                   "lambda_": 300E3, # 300 km
+                                   "nugget": 0.2,
+                                   "drift_function": None,
+                                   "radius": 750E3, # 750 km
+                                   "boundary_check": None,
+                                   "num_threads": 0
+                                   }
+
+        # -- Load Profile Data -- #
+        prof_lons = ds_obs["lon"].values
+        prof_lats = ds_obs["lat"].values
+        prof_times = ds_obs["analysis_time"].values
+        prof_values = {var: ds_obs[f"{var}_anom"].values for var in self._variables}
+
+        # -- Load Model Grid Data -- #
+        grid_lons = ds_mdl["lon"].values.flatten()
+        grid_lats = ds_mdl["lat"].values.flatten()
+        grid_coords = np.vstack((grid_lons, grid_lats)).T
+        grid_shape = ds_mdl["lon"].shape
+
+        logger.info("Completed: Loaded synthetic profiles and model grid data.")
+
+        # -- Inverse Distance Weighted (IDW) Interpolation -- #
+        # Identify unique analysis times:
+        times = np.unique(prof_times)
+
+        # Determine maximum depth level to regrid:
+        k_max = np.where(ds_mdl["depth"] <= self._depth_max)[0][-1] + 1
+
+        # Initialise output Dataset:
+        ds_out = xr.Dataset()
+
+        # Iterate over each variable to regrid:
+        for var in self._variables:
+            logger.info(f"In Progress: Regridding variable `{var}` using pyinterp.kriging()")
+            shape = (len(times), ds_mdl["lev"].size, ds_mdl["j"].size, ds_mdl["i"].size)
+            ds_out[f"{var}_anom_regrid"] = xr.DataArray(
+                np.full(shape, np.nan, dtype=ds_mdl[var].dtype),
+                dims=("time", "lev", "j", "i"),
+                coords={
+                    "time": times,
+                    "depth": ds_mdl["depth"],
+                    "lat": ds_mdl["lat"],
+                    "lon": ds_mdl["lon"]
+                    },
+                name=f"{var}_anom_regrid",
+                )
+
+            print(ds_out[f"{var}_anom_regrid"])
+
+            # Iterate over unique time-steps:
+            for n in tqdm(range(len(times)),
+                          desc="Interpolation Progress",
+                          unit="time-step",
+                          ):
+                # Select only profiles at chosen time-step:
+                time_mask = prof_times == times[n]
+                lons = prof_lons[time_mask]
+                lats = prof_lats[time_mask]
+                coords = np.vstack((lons, lats)).T
+
+                # Perform IDW interpolation at each vertical level:
+                for k in range(k_max):
+                    # Select profile values at chosen vertical level:
+                    data = prof_values[var][time_mask, k]
+                    nan_mask = ~np.isnan(data)
+
+                    # Define R-tree configured with ECEF geodetic system:
+                    mesh = pyinterp.RTree3D(spheroid=geographic.Spheroid())
+                    # Add sparse synthetic profiles, excluding NaNs values:
+                    mesh.packing(coords[nan_mask, :], data[nan_mask])
+
+                    # Perform Kriging interpolation onto target ocean model grid:
+                    result, _ = pyinterp.kriging(
+                        mesh,
+                        grid_coords,
+                        **self._interp_kwargs
+                    )
+
+                    # Apply land-sea mask to regridded field:
+                    ds_out[f"{var}_anom_regrid"].data[n, k, :, :] = np.where(ds_mdl["mask"][k, :, :],
+                                                                             result.reshape(grid_shape),
+                                                                             np.nan
+                                                                             )
+
+        logger.info(f"Completed: Regridded variable `{var}` using pyinterp.kriging()")
 
         return ds_out

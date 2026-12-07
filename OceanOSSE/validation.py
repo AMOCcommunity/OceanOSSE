@@ -322,7 +322,7 @@ class RegriddingConfig(BaseModel):
         regridder_kwargs = { ... }
     """
 
-    name: Literal["Test", "InverseDistanceWeighted"] = "Test"
+    name: Literal["Test", "InverseDistanceWeighted", "Kriging"] = "Test"
     module: str | None = None
     regridder_kwargs: dict[str, Any] = Field(default_factory=dict)
 

@@ -104,10 +104,11 @@ seed = 43
 
 # ========================== Regridding ========================== #
 [regridding]
-name = "Kriging"
+name = "InverseDistanceWeighted"
 
 [regridding.regridder_kwargs]
 depth_max = 2000.0
+vertical_taper = { lengthscale = 500.0, method = "cosine" }
 
 # ========================== Outputs ========================== #
 [outputs]

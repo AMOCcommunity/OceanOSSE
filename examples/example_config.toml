@@ -81,7 +81,8 @@ open_kwargs = { engine = "netcdf4" }
 
 # ========================== Sampling ==========================
 [sampling]
-name = "random"
+name = "Random"
+write_samples = true
 
 [sampling.sampler_kwargs]
 n_samples = 10000
@@ -91,12 +92,12 @@ end_date = "2026-12-31"
 bbox = [-180, -90, 180, 90]
 
 [[sampling.error_kernels]]
-name = "test"
+name = "Test"
 kwargs = { sigma = 1.0 }
 
 # ========================== Regridding ==========================
 [regridding]
-name = "idw"
+name = "InverseDistanceWeighted"
 
 [regridding.regridder_kwargs]
 depth_max = 2000.0

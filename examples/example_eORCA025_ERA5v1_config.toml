@@ -9,7 +9,9 @@
 # ========================== Domain ========================== #
 [domain]
 format = "NetCDF"
+# 3-dimensional land-sea mask:
 mask = "tmask"
+# Ocean grid cell thickness:
 thkcello = "e3t_0"
 
 [domain.dimensions]
@@ -55,6 +57,7 @@ open_kwargs = { engine = "netcdf4" }
 
 # ========================== Climatology ========================== #
 [climatology]
+# Read the climatology from a precomputed NetCDF file, otherwise calculate from input data:
 read_climatology = true
 
 [climatology.dimensions]
@@ -80,7 +83,7 @@ open_kwargs = { engine = "netcdf4", chunks = {} }
 # ========================== Sampling ========================== #
 [sampling]
 name = "Random"
-write_samples = true
+write_samples = false
 
 [sampling.sampler_kwargs]
 n_samples = 10000
@@ -101,7 +104,7 @@ seed = 43
 
 # ========================== Regridding ========================== #
 [regridding]
-name = "InverseDistanceWeighted"
+name = "Kriging"
 
 [regridding.regridder_kwargs]
 depth_max = 2000.0

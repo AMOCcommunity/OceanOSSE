@@ -11,7 +11,12 @@ import logging
 
 import xarray as xr
 
-from OceanOSSE.gridding.regridder import IDWRegridder, MockRegridder, Regridder
+from OceanOSSE.gridding.regridder import (
+    IDWRegridder,
+    KrigingRegridder,
+    MockRegridder,
+    Regridder,
+)
 from OceanOSSE.io.dataloader import DataLoader, NetCDFDataLoader
 from OceanOSSE.io.datawriter import DataWriter, NetCDFDataWriter
 from OceanOSSE.sampling.sampler import (
@@ -38,6 +43,7 @@ _OBS_SAMPLER_REGISTRY: dict[str, type[ObsSampler]] = {
 _REGRIDDER_REGISTRY: dict[str, type[Regridder]] = {
     "Test": MockRegridder,
     "InverseDistanceWeighted": IDWRegridder,
+    "Kriging": KrigingRegridder,
 }
 
 _DATA_WRITER_REGISTRY: dict[str, type[DataWriter]] = {

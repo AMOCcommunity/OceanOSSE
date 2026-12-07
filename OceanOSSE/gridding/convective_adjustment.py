@@ -3,52 +3,7 @@ import numpy as np
 import xarray as xr
 
 
-def convective_adjustment(
-    SA: xr.DataArray,
-    CT: xr.DataArray,
-    p: xr.DataArray,
-    h: xr.DataArray,
-    dim="lev",
-    ) -> tuple[xr.DataArray, xr.DataArray]:
-    """
-    Apply convective adjustment along a specified depth dimension (`dim`).
-
-    Parameters
-    ----------
-    SA : xarray.DataArray
-        Absolute Salinity
-    CT : xarray.DataArray
-        Conservative Temperature
-    p : xarray.DataArray
-        Pressure (dbar)
-    h : xarray.DataArray
-        Grid cell thickness
-    dim : str, optional
-        Name of the depth dimension (default is "lev")
-
-    Returns
-    -------
-    SA_out : xarray.DataArray
-        Adjusted Absolute Salinity
-    CT_out : xarray.DataArray
-        Adjusted Conservative Temperature
-    """
-    SA_out, CT_out = xr.apply_ufunc(
-        _convective_adjustment,
-        SA,
-        CT,
-        p,
-        h,
-        input_core_dims=[[dim], [dim], [dim], [dim]],
-        output_core_dims=[[dim], [dim]],
-        dask="parallelized",
-        vectorize=True,
-        output_dtypes=[SA.dtype, CT.dtype],
-    )
-
-    return SA_out, CT_out
-
-
+# -- Utility Functions -- #
 def _convective_adjustment(
     SA: np.ndarray,
     CT: np.ndarray,
@@ -171,5 +126,52 @@ def _convective_adjustment(
 
     SA_out[:nwet] = SA_new
     CT_out[:nwet] = CT_new
+
+    return SA_out, CT_out
+
+
+# -- Public Functions -- #
+def apply_convective_adjustment(
+    SA: xr.DataArray,
+    CT: xr.DataArray,
+    p: xr.DataArray,
+    h: xr.DataArray,
+    dim="lev",
+    ) -> tuple[xr.DataArray, xr.DataArray]:
+    """
+    Apply convective adjustment along a specified depth dimension (`dim`).
+
+    Parameters
+    ----------
+    SA : xarray.DataArray
+        Absolute Salinity
+    CT : xarray.DataArray
+        Conservative Temperature
+    p : xarray.DataArray
+        Pressure (dbar)
+    h : xarray.DataArray
+        Grid cell thickness
+    dim : str, optional
+        Name of the depth dimension (default is "lev")
+
+    Returns
+    -------
+    SA_out : xarray.DataArray
+        Adjusted Absolute Salinity
+    CT_out : xarray.DataArray
+        Adjusted Conservative Temperature
+    """
+    SA_out, CT_out = xr.apply_ufunc(
+        _convective_adjustment,
+        SA,
+        CT,
+        p,
+        h,
+        input_core_dims=[[dim], [dim], [dim], [dim]],
+        output_core_dims=[[dim], [dim]],
+        dask="parallelized",
+        vectorize=True,
+        output_dtypes=[SA.dtype, CT.dtype],
+    )
 
     return SA_out, CT_out

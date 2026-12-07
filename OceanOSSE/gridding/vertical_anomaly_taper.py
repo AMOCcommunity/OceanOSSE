@@ -18,49 +18,15 @@ import xarray as xr
 _VALID_METHODS = ("linear", "double_tanh", "cosine", "quintic")
 
 
-# -- Helper Functions -- #
-def _resolve_dim_and_depth(
-    data: xr.DataArray | xr.Dataset,
-    dim: str,
-    depth_coord: str | None,
-) -> tuple[str, str]:
-    """Resolve the vertical dimension name and 1D depth coordinate name."""
-    if dim in data.dims:
-        vert_dim = dim
-        if depth_coord is None:
-            if dim in data.coords:
-                z_coord = dim
-            elif "depth" in data.coords and data["depth"].dims == (vert_dim,):
-                z_coord = "depth"
-            else:
-                raise ValueError(
-                    f"No 1D depth coordinate found for dimension {dim!r}; "
-                    "pass ``depth_coord`` explicitly."
-                )
-        else:
-            z_coord = depth_coord
-    elif dim in data.coords and data[dim].ndim == 1:
-        z_coord = dim
-        vert_dim = str(data[dim].dims[0])
-    else:
-        raise ValueError(
-            f"{dim!r} must be a vertical dimension or a 1D depth coordinate in input data."
-        )
-
-    if z_coord not in data.coords or data[z_coord].dims != (vert_dim,):
-        raise ValueError(
-            f"Depth coordinate {z_coord!r} must be a 1D coordinate along dimension {vert_dim!r}."
-        )
-
-    return vert_dim, z_coord
-
-
+# -- Utility Functions -- #
 def _compute_weights_np(
     s: np.ndarray,
     method: str,
     tanh_steepness: float,
 ) -> np.ndarray:
-    """Compute taper weights for normalized depth ``s`` in ``[0, 1]``."""
+    """
+    Compute taper weights for normalized depth ``s`` in ``[0, 1]``.
+    """
     if method == "linear":
         return 1.0 - s
     if method == "double_tanh":
@@ -85,7 +51,9 @@ def _taper_numpy(
     min_depth: float | None,
     max_depth: float | None,
 ) -> np.ndarray:
-    """Fused NumPy kernel to spread and taper along the last axis."""
+    """
+    Fused NumPy kernel to spread and taper along the last axis.
+    """
     descending = z.size > 1 and z[-1] < z[0]
     if descending:
         arr = arr[..., ::-1]
@@ -142,7 +110,9 @@ def _taper_dataarray(
     min_depth: float | None,
     max_depth: float | None,
 ) -> xr.DataArray:
-    """Apply ``_taper_numpy`` across ``da`` while preserving dimension order."""
+    """
+    Apply ``_taper_numpy`` across ``da`` while preserving dimension order.
+    """
     # Core dim must live in a single Dask chunk for apply_ufunc
     if da.chunks is not None and len(da.chunks[da.get_axis_num(dim)]) > 1:
         da = da.chunk({dim: -1})
@@ -171,11 +141,10 @@ def _taper_dataarray(
 
 
 # -- Public Functions -- #
-def taper_anomalies(
+def apply_vertical_anomaly_taper(
     data: xr.DataArray | xr.Dataset,
+    variables: list[str] | None = None,
     lengthscale: float = 500.0,
-    dim: str = "lev",
-    depth_coord: str | None = None,
     method: Literal["linear", "double_tanh", "cosine", "quintic"] = "cosine",
     tanh_steepness: float = 3.0,
     min_depth: float | None = None,
@@ -193,17 +162,13 @@ def taper_anomalies(
     Parameters
     ----------
     data : xarray.DataArray or xarray.Dataset
-        Anomaly field containing vertical dimension ``dim`` (or 1D depth
-        coordinate ``dim``, e.g., ``"depth"`` on dimension ``"lev"``).
+        Anomaly field containing vertical dimension ``lev``.
+    variables : list of str or None, optional
+        List of variable names to apply the vertical anomaly taper to. If ``None``,
+        all variables are processed, by default ``None``.
     lengthscale : float, optional
         Vertical distance over which the deepest observed anomaly is spread
         and tapered to zero, by default 500.0.
-    dim : str, optional
-        Name of the vertical dimension (e.g., ``"lev"``) or 1D depth
-        coordinate (e.g., ``"depth"``), by default ``"lev"``.
-    depth_coord : str or None, optional
-        Name of the 1D depth coordinate along ``dim`` (positive downward).
-        If ``None``, inferred from ``dim`` or ``"depth"``, by default ``None``.
     method : {"linear", "double_tanh", "cosine", "quintic"}, optional
         Tapering profile to apply across ``lengthscale``, by default ``"cosine"``.
     tanh_steepness : float, optional
@@ -225,12 +190,14 @@ def taper_anomalies(
     Raises
     ------
     ValueError
-        If ``dim``/``depth_coord`` cannot be resolved, ``lengthscale`` or
-        ``tanh_steepness`` is not positive, ``method`` is unknown, or
-        ``max_depth <= min_depth``.
+        If ``lengthscale`` or ``tanh_steepness`` is not positive,
+        ``method`` is unknown, or ``max_depth <= min_depth``.
     """
     # -- Validate Inputs -- #
-    vert_dim, z_coord = _resolve_dim_and_depth(data, dim=dim, depth_coord=depth_coord)
+    if variables is not None and not isinstance(variables, list):
+        raise TypeError("``variables`` must be a list of strings or None.")
+    if variables is not None and not isinstance(data, xr.Dataset):
+        raise TypeError("``data`` must be an xarray.Dataset when ``variables`` is specified.")
     if lengthscale <= 0.0:
         raise ValueError("``lengthscale`` must be strictly positive.")
     if tanh_steepness <= 0.0:
@@ -243,7 +210,12 @@ def taper_anomalies(
         raise ValueError("``max_depth`` must be strictly greater than ``min_depth``.")
 
     # -- Apply Tapering -- #
+    vert_dim, z_coord = "lev", "depth"
+
     if isinstance(data, xr.Dataset):
+        if variables is None:
+            variables = list(data.data_vars)
+        # Apply vertical taper to list of variables:
         return data.map(
             lambda da: (
                 _taper_dataarray(
@@ -256,18 +228,23 @@ def taper_anomalies(
                     min_depth=min_depth,
                     max_depth=max_depth,
                 )
-                if vert_dim in da.dims
+                if (da.name in variables) and (vert_dim in da.dims)
                 else da
             )
         )
 
-    return _taper_dataarray(
-        data,
-        lengthscale=lengthscale,
-        dim=vert_dim,
-        depth_coord=z_coord,
-        method=method,
-        tanh_steepness=tanh_steepness,
-        min_depth=min_depth,
-        max_depth=max_depth,
-    )
+    elif isinstance(data, xr.DataArray):
+        # Apply vertical taper to single variable:
+        return _taper_dataarray(
+            data,
+            lengthscale=lengthscale,
+            dim=vert_dim,
+            depth_coord=z_coord,
+            method=method,
+            tanh_steepness=tanh_steepness,
+            min_depth=min_depth,
+            max_depth=max_depth,
+        )
+
+    else:
+        raise TypeError("``data`` must be an xarray.DataArray or xarray.Dataset.")

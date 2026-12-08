@@ -191,6 +191,7 @@ class DomainConfig(BaseModel):
     format: Literal["NetCDF"] = "NetCDF"
     mask: str = "mask"
     thkcello: str = "thkcello"
+    sampling_mask: str | None = None
     dimensions: DomainDimensionsConfig = Field(default_factory=DomainDimensionsConfig)
     coordinates: DomainCoordinatesConfig = Field(default_factory=DomainCoordinatesConfig)
     variables: dict[str, VariableConfig]
@@ -287,7 +288,7 @@ class SamplingConfig(BaseModel):
         error_kernels = [{...}, {...}]
     """
 
-    name: Literal["Test", "Random", "NearestNeighbor"] = "Test"
+    name: Literal["Test", "Random", "NearestNeighbour"] = "Test"
     module: str | None = None
     write_samples: bool = False
     sampler_kwargs: dict[str, Any] = Field(default_factory=dict)
@@ -306,6 +307,14 @@ class SamplingConfig(BaseModel):
         if (self.name is None) and (self.sampler_kwargs is None):
             raise ValueError(
                 "``[sampling]``: both 'name' and 'sampler_kwargs' must be specified."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def plugin_requires_compatible_sampler_kwargs(self) -> SamplingConfig:
+        if (self.sampler_kwargs.get("use_sampling_mask")) and (self.sampler_kwargs.get("bbox") is not None):
+            raise ValueError(
+                "``[sampling]``: 'bbox' cannot be specified at the same time as 'use_sampling_mask = true'."
             )
         return self
 

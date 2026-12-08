@@ -35,6 +35,8 @@ class Regridder(abc.ABC):
     ----------
     variables : list of str or None, optional
         List of variable names to regrid.
+    kwargs : dict, optional
+        Additional keyword arguments for the regridding method.
     """
 
     def __init__(

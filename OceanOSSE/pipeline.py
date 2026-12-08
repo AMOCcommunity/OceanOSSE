@@ -21,7 +21,7 @@ from OceanOSSE.io.dataloader import DataLoader, NetCDFDataLoader
 from OceanOSSE.io.datawriter import DataWriter, NetCDFDataWriter
 from OceanOSSE.sampling.sampler import (
     MockObsSampler,
-    NNSampler,
+    NearestNeighbourSampler,
     ObsSampler,
     RandomSampler,
 )
@@ -36,7 +36,7 @@ _DATA_LOADER_REGISTRY: dict[str, type[DataLoader]] = {
 
 _OBS_SAMPLER_REGISTRY: dict[str, type[ObsSampler]] = {
     "Test": MockObsSampler,
-    "NearestNeighbor": NNSampler,
+    "NearestNeighbour": NearestNeighbourSampler,
     "Random": RandomSampler,
 }
 

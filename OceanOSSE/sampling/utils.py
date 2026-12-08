@@ -72,6 +72,7 @@ def _collect_obs_probability(
     ds_mdl : xr.Dataset,
     start_date: str | None = None,
     end_date: str | None = None,
+    sampling_mask: str | None = None,
     bbox: tuple | None = None
     ) -> xr.Dataset:
     """
@@ -87,6 +88,9 @@ def _collect_obs_probability(
         Start date for the time period (inclusive), by default None.
     end_date : str | None, optional
         End date for the time period (inclusive), by default None.
+    sampling_mask : str | None, optional
+        Name of the 2-dimensional sampling mask variable in the ocean model dataset,
+        by default None.
     bbox : tuple | None, optional
         Geographical region to select Argo profiles from given by a bounding
         box in the form (min_lon, min_lat, max_lon, max_lat), by default None.
@@ -99,7 +103,12 @@ def _collect_obs_probability(
     # -- Collect Ocean Model Variables -- #
     longitude = ds_mdl["lon"].values
     latitude = ds_mdl["lat"].values
-    mask = ds_mdl["mask"].isel(lev=0).values
+    if sampling_mask is not None:
+        # Combine land-sea mask with specified sampling mask:
+        mask = (ds_mdl["mask"].isel(lev=0) & ds_mdl[sampling_mask]).values
+    else:
+        # Use only land-sea mask:
+        mask = ds_mdl["mask"].isel(lev=0).values
 
     # --- Optionally Apply Region to Land-Sea Mask --- #
     # Defining shape of geographical coordinates:

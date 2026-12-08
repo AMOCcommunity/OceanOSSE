@@ -536,7 +536,7 @@ class MockObsSampler(ObsSampler):
         return ds_mdl
 
 
-class NNSampler(ObsSampler):
+class NearestNeighbourSampler(ObsSampler):
     """
     Basic nearest neighbour ObsSampler to sample gridded ocean model output
     analogously to an ocean observing platform (e.g., Argo floats).
@@ -551,7 +551,7 @@ class NNSampler(ObsSampler):
                  error_kernels: list[ErrorKernel] | None = None,
                  start_date: str | None = None,
                  end_date: str | None = None,
-                 bbox: list[float] | None = None
+                 bbox: list[float] | None = None,
                  ):
         # -- Validate Inputs -- #
         if error_kernels is not None:
@@ -567,7 +567,7 @@ class NNSampler(ObsSampler):
         if end_date is not None and not isinstance(end_date, str):
             raise TypeError("``end_date`` must be a string (YYYY-MM-DD) or None.")
         if bbox is not None and not (isinstance(bbox, list) and len(bbox) == 4):
-            raise TypeError("``bbox`` must be a list of length 4 (min_lon, min_lat, max_lon, max_lat).")
+            raise TypeError("``bbox`` must be a list of length 4 [min_lon, min_lat, max_lon, max_lat].")
 
         # -- Initialise ObsSampler -- #
         super().__init__(error_kernels=error_kernels)
@@ -623,7 +623,7 @@ class NNSampler(ObsSampler):
         return cls(error_kernels=error_kernels or None,
                    start_date=start_date,
                    end_date=end_date,
-                   bbox=bbox
+                   bbox=bbox,
                    )
 
 
@@ -657,7 +657,7 @@ class NNSampler(ObsSampler):
         # Collect historical observational profiles:
         ds_prof = _collect_obs_profiles(start_date=ds_mdl["time"].min().dt.strftime("%Y-%m-%d").item(),
                                         end_date=ds_mdl["time"].max().dt.strftime("%Y-%m-%d").item(),
-                                        bbox=None,
+                                        bbox=self._bbox,
                                         )
 
         if method == "ij":
@@ -892,7 +892,8 @@ class RandomSampler(ObsSampler):
                  source: str = "argo",
                  start_date: str | None = None,
                  end_date: str | None = None,
-                 bbox: list[float] | None = None
+                 bbox: list[float] | None = None,
+                 sampling_mask: bool = False
                  ):
         # -- Validate Inputs -- #
         if error_kernels is not None:
@@ -927,6 +928,10 @@ class RandomSampler(ObsSampler):
         if bbox is not None and not (isinstance(bbox, list) and len(bbox) == 4):
             raise TypeError("``bbox`` must be a list of length 4 (min_lon, min_lat, max_lon, max_lat) or None.")
         self._bbox = bbox
+
+        if not isinstance(sampling_mask, str) and sampling_mask is not None:
+            raise TypeError("``sampling_mask`` must be a string or None.")
+        self._sampling_mask = sampling_mask
 
     @classmethod
     def from_config(cls, config: dict) -> Self:
@@ -977,17 +982,23 @@ class RandomSampler(ObsSampler):
                 "Missing `end_date` entry in [sampling.sampler_kwargs] in config .toml file -> default is None."
             )
         bbox = sampler_kwargs.get("bbox", None)
-        if bbox is None:
-            logger.info(
-                "Missing `bbox` entry in [sampling.sampler_kwargs] in config .toml file -> default is None."
-            )
+        
+        if sampler_kwargs.get("use_sampling_mask", False):
+            sampling_mask = config["domain"].get("sampling_mask", None)
+            if sampling_mask is None:
+                raise ValueError(
+                    "Missing `sampling_mask` entry in [domain] table of config .toml file."
+                )
+        else:
+            sampling_mask = None
 
         return cls(error_kernels=error_kernels or None,
                    n_samples=n_samples,
                    source=source,
                    start_date=start_date,
                    end_date=end_date,
-                   bbox=bbox
+                   bbox=bbox,
+                   sampling_mask=sampling_mask,
                    )
 
     def collect_samples(
@@ -1116,10 +1127,11 @@ class RandomSampler(ObsSampler):
         # -- Collect probability distribution for sampling -- #
         if self._source == "argo":
             ds_prob = _collect_obs_probability(ds_mdl=ds_mdl,
-                                            start_date=self._start_date,
-                                            end_date=self._end_date,
-                                            bbox=self._bbox
-                                            )
+                                               start_date=self._start_date,
+                                               end_date=self._end_date,
+                                               sampling_mask=self._sampling_mask,
+                                               bbox=self._bbox,
+                                               )
             logger.info(
                 "--> Completed: Collected probability distribution for historical Argo profile observations."
             )

@@ -1,0 +1,126 @@
+# ============================================================
+# OceanOSSE Example Configuration: NEMO eORCA025 ERA5v1
+# ============================================================
+# To run:
+#   OceanOSSE run examples/example_config.toml
+#   OceanOSSE run examples/example_config.toml --dry-run
+# ============================================================
+
+# ========================== Domain ========================== #
+[domain]
+format = "NetCDF"
+# 3-dimensional land-sea mask:
+mask = "tmask"
+# Ocean grid cell thickness:
+thkcello = "e3t_0"
+# 2-dimensional sampling (regional) mask:
+sampling_mask = "atlmsk"
+
+[domain.dimensions]
+lev  = "nav_lev"
+j    = "y"
+i    = "x"
+
+[domain.coordinates]
+depth = "nav_lev"
+lon = "nav_lon"
+lat = "nav_lat"
+
+[domain.variables.tmask]
+path = "/dssgfs01/scratch/npd/simulations/Domains/eORCA025/eORCA025_ERA5v1_domain_cfg_mesh_mask_util.nc"
+open_kwargs = { engine = "netcdf4" }
+
+[domain.variables.e3t_0]
+path = "/dssgfs01/scratch/npd/simulations/Domains/eORCA025/eORCA025_ERA5v1_domain_cfg_mesh_mask_util.nc"
+open_kwargs = { engine = "netcdf4" }
+
+[domain.variables.atlmsk]
+path = "/dssgfs01/scratch/npd/simulations/Domains/eORCA025/eORCA025_ERA5v1_domain_cfg_mesh_mask_util.nc"
+open_kwargs = { engine = "netcdf4" }
+
+# ========================== Inputs ========================== #
+[inputs]
+
+[inputs.dimensions]
+time = "time_counter"
+lev  = "deptht"
+j    = "y"
+i    = "x"
+
+[inputs.coordinates]
+time = "time_counter"
+depth = "deptht"
+lon = "nav_lon"
+lat = "nav_lat"
+
+[inputs.variables.thetao_con]
+path = "/dssgfs01/working/otooth/Software/OceanOSSE/examples/links/eORCA025_ERA5_1m_grid_T_*.nc"
+open_kwargs = { engine = "netcdf4", chunks = {} }
+
+[inputs.variables.so_abs]
+path = "/dssgfs01/working/otooth/Software/OceanOSSE/examples/links/eORCA025_ERA5_1m_grid_T_*.nc"
+open_kwargs = { engine = "netcdf4", chunks = {} }
+
+# ========================== Climatology ========================== #
+[climatology]
+# Read the climatology from a precomputed NetCDF file, otherwise calculate from input data:
+read_climatology = false
+
+[climatology.dimensions]
+month = "month"
+lev = "lev"
+j = "j"
+i = "i"
+
+[climatology.coordinates]
+lat = "lat"
+lon = "lon"
+depth = "depth"
+month = "month"
+
+[climatology.variables.thetao_con]
+# path = "/dssgfs01/working/otooth/Software/OceanOSSE/OceanOSSE/eORCA025_ERA5v1_2000-01_2026-12_climatology.nc"
+# open_kwargs = { engine = "netcdf4", chunks = {} }
+
+[climatology.variables.so_abs]
+# path = "/dssgfs01/working/otooth/Software/OceanOSSE/OceanOSSE/eORCA025_ERA5v1_2000-01_2026-12_climatology.nc"
+# open_kwargs = { engine = "netcdf4", chunks = {} }
+
+# ========================== Sampling ========================== #
+[sampling]
+name = "Random"
+write_samples = false
+
+[sampling.sampler_kwargs]
+n_samples = 10000
+source = "argo"
+start_date = "2004-01-01"
+end_date = "2026-12-31"
+use_sampling_mask = true
+# bbox = [min_lon, min_lat, max_lon, max_lat]
+
+[[sampling.error_kernels]]
+name = "InstrumentPrecision"
+precision = { "thetao_con" = 0.002, "so_abs" = 0.01 }
+seed = 42
+
+[[sampling.error_kernels]]
+name = "InstrumentCalibration"
+bias = { "thetao_con" = 0.002, "so_abs" = 0.0035 }
+seed = 43
+
+# ========================== Regridding ========================== #
+[regridding]
+name = "InverseDistanceWeighted"
+
+[regridding.regridder_kwargs]
+depth_max = 2000.0
+vertical_taper = { lengthscale = 500.0, method = "cosine" }
+
+# ========================== Outputs ========================== #
+[outputs]
+output_dir = "/dssgfs01/working/otooth/Software/OceanOSSE/OceanOSSE"
+output_name = "eORCA025_ERA5v1"
+date_format = "M"
+chunks = { time_counter = 12 }
+writer_kwargs = { unlimited_dims = "time_counter", mode = "w" }

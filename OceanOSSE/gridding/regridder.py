@@ -382,9 +382,9 @@ class IDWRegridder(Regridder):
             raise TypeError("ds_mdl must be an xarray.Dataset.")
 
         if self._interp_kwargs is None:
-            self._interp_kwargs = {"k": 12,
+            self._interp_kwargs = {"k": 9,
                                    "p": 2,
-                                   "radius": 300E3, # 300 km
+                                   "radius": 500E3, # 500 km
                                    "boundary_check": None,
                                    "num_threads": 0,
                                    }
@@ -471,6 +471,8 @@ class IDWRegridder(Regridder):
                                                                              result.reshape(grid_shape),
                                                                              np.nan
                                                                              )
+                    # Reconstruct regridded field from climatology + regridded anomalies:
+                    ds_out[f"{var}_regrid"] = ds_out[f"{var}_anom_regrid"] + ds_mdl[f"{var}_climatology"]
 
         logger.info(f"Completed: Regridded variable `{var}` using pyinterp.inverse_distance_weighting()")
 

@@ -75,6 +75,8 @@ def get_error_kernels(config: dict) -> list[ErrorKernel] | None:
 
             # -- Instantiate ErrorKernel from configuration -- #
             kernels.append(Kernel.from_config(config=config))
+    else:
+        kernels = None
 
     return kernels
 
@@ -349,9 +351,9 @@ class InstrumentCalibrationErrorKernel(ErrorKernel):
             # Generate random noise based on specified calibration bias and add to observations:
             profile_id = ds["profile_id"]
             bias = xr.full_like(profile_id, fill_value=0, dtype=ds[var_anom].dtype)
-            bias.data = self._rng.uniform(
-                low=-bias_std,
-                high=bias_std,
+            bias.data = self._rng.normal(
+                loc=0.0,
+                scale=bias_std,
                 size=profile_id.size
                 ).astype(ds[var_anom].dtype, copy=False)
             ds_out[var_anom].data = ds[var_anom] + bias
@@ -601,8 +603,8 @@ class NearestNeighbourSampler(ObsSampler):
         # -- Instantiate NNSampler from config dict -- #
         sampler_kwargs = config["sampling"].get("sampler_kwargs", None)
         if sampler_kwargs is None:
-            logger.info(
-                "Missing `sampler_kwargs` entry in [sampling] in config .toml file -> default is None."
+            raise ValueError(
+                "Missing `sampler_kwargs` entry in [sampling] in config .toml file."
             )
         start_date = sampler_kwargs.get("start_date", None)
         if start_date is None:
@@ -630,7 +632,7 @@ class NearestNeighbourSampler(ObsSampler):
     def collect_samples(
         self,
         ds_mdl : xr.Dataset,
-        ds_prof: xr.Dataset,
+        ds_prof: xr.Dataset | None = None,
         method: str = "ij"
         ) -> xr.Dataset:
         """
@@ -641,8 +643,9 @@ class NearestNeighbourSampler(ObsSampler):
         ----------
         ds_mdl : xarray.Dataset
             Dataset of gridded ocean model outputs.
-        ds_prof : xarray.Dataset
+        ds_prof : xarray.Dataset | None
             Dataset of synthetic observation locations.
+            If None, historical observational profiles will be collected.
         method : str, optional
             Method for sampling the gridded ocean model outputs. Options are:
             - "ij" : Use nearest neighbour in i,j grid coordinates.
@@ -655,10 +658,11 @@ class NearestNeighbourSampler(ObsSampler):
             Sampled synthetic observations dataset.
         """
         # Collect historical observational profiles:
-        ds_prof = _collect_obs_profiles(start_date=ds_mdl["time"].min().dt.strftime("%Y-%m-%d").item(),
-                                        end_date=ds_mdl["time"].max().dt.strftime("%Y-%m-%d").item(),
-                                        bbox=self._bbox,
-                                        )
+        if ds_prof is None:
+            ds_prof = _collect_obs_profiles(start_date=ds_mdl["time"].min().dt.strftime("%Y-%m-%d").item(),
+                                            end_date=ds_mdl["time"].max().dt.strftime("%Y-%m-%d").item(),
+                                            bbox=self._bbox,
+                                            )
 
         if method == "ij":
             # Find nearest model grid point in i,j coordinates for each profile:
@@ -685,7 +689,7 @@ class NearestNeighbourSampler(ObsSampler):
     def sample(
         self,
         ds_mdl: xr.Dataset,
-        ds_prof: xr.Dataset,
+        ds_prof: xr.Dataset | None = None,
         method="ij"
         ) -> xr.Dataset:
         """
@@ -695,8 +699,9 @@ class NearestNeighbourSampler(ObsSampler):
         ----------
         ds_mdl : xarray.Dataset
             Dataset of gridded ocean model outputs.
-        ds_prof : xarray.Dataset
+        ds_prof : xarray.Dataset | None
             Dataset of synthetic observation locations.
+            If None, historical observational profiles will be collected.
         method : str, optional
             Method for sampling the gridded ocean model outputs. Options are:
             - "ij" : Use nearest neighbour in i,j grid coordinates.
@@ -893,7 +898,8 @@ class RandomSampler(ObsSampler):
                  start_date: str | None = None,
                  end_date: str | None = None,
                  bbox: list[float] | None = None,
-                 sampling_mask: bool = False
+                 sampling_mask: str | None = None,
+                 seed: int | None = None,
                  ):
         # -- Validate Inputs -- #
         if error_kernels is not None:
@@ -933,6 +939,12 @@ class RandomSampler(ObsSampler):
             raise TypeError("``sampling_mask`` must be a string or None.")
         self._sampling_mask = sampling_mask
 
+        if not isinstance(seed, int) and seed is not None:
+            raise TypeError("``seed`` must be an int or None.")
+        self._rng = np.random.default_rng(seed=seed)
+        if seed is None:
+            logger.info(f"RandomSampler seed not specified, using default entropy to generate random profiles -> seed={self._rng.bit_generator.seed_seq.entropy}.")
+
     @classmethod
     def from_config(cls, config: dict) -> Self:
         """
@@ -957,7 +969,7 @@ class RandomSampler(ObsSampler):
         # -- Instantiate RandomSampler from config dict -- #
         sampler_kwargs = config["sampling"].get("sampler_kwargs", None)
         if sampler_kwargs is None:
-            logger.info(
+            raise ValueError(
                 "Missing `sampler_kwargs` entry in [sampling] table of config .toml file."
             )
 
@@ -981,8 +993,6 @@ class RandomSampler(ObsSampler):
             logger.info(
                 "Missing `end_date` entry in [sampling.sampler_kwargs] in config .toml file -> default is None."
             )
-        bbox = sampler_kwargs.get("bbox", None)
-        
         if sampler_kwargs.get("use_sampling_mask", False):
             sampling_mask = config["domain"].get("sampling_mask", None)
             if sampling_mask is None:
@@ -992,6 +1002,9 @@ class RandomSampler(ObsSampler):
         else:
             sampling_mask = None
 
+        bbox = sampler_kwargs.get("bbox", None)
+        seed = sampler_kwargs.get("seed", None)
+
         return cls(error_kernels=error_kernels or None,
                    n_samples=n_samples,
                    source=source,
@@ -999,6 +1012,7 @@ class RandomSampler(ObsSampler):
                    end_date=end_date,
                    bbox=bbox,
                    sampling_mask=sampling_mask,
+                   seed=seed,
                    )
 
     def collect_samples(
@@ -1059,7 +1073,7 @@ class RandomSampler(ObsSampler):
                 t_inds = np.arange(ds_mdl["time"].size)
                 t_mask = ds_mdl["time"].astype("datetime64[M]") == t_monthly.isel(time=t)
                 # Use uniform random sampling with replacement within the target month:
-                time_index.data[nst:nen] = np.random.choice(a=t_inds[t_mask], size=self._n_samples)
+                time_index.data[nst:nen] = self._rng.choice(a=t_inds[t_mask], size=self._n_samples)
 
             # Assign all profiles analysis index of target month:
             analysis_index.data[nst:nen] = t
@@ -1067,6 +1081,7 @@ class RandomSampler(ObsSampler):
             # Collect (i,j) indices for randomly sampled profiles:
             i_index.data[nst:nen], j_index.data[nst:nen] = self._collect_random_sample(ds_mdl=ds_mdl,
                                                                                        n_samples=self._n_samples,
+                                                                                       rng=self._rng,
                                                                                        probability=prob
                                                                                        )
 
@@ -1157,7 +1172,8 @@ class RandomSampler(ObsSampler):
         self,
         ds_mdl: xr.Dataset,
         n_samples: int,
-        probability: xr.DataArray = None
+        rng: np.random.Generator,
+        probability: xr.DataArray = None,
         ) -> tuple[np.ndarray, np.ndarray]:
         """
         Collect a random set of profiles in the model domain. 
@@ -1169,9 +1185,11 @@ class RandomSampler(ObsSampler):
         ds_mdl : xarray.Dataset
             Gridded ocean model dataset.
         n_samples : int 
-            Number of samples desired
+            Number of samples desired.
+        rng : np.random.Generator
+            Random number generator for reproducibility.
         probability : xarray.DataArray
-            Sampling probability distribution
+            Sampling probability distribution.
 
         Returns
         -------
@@ -1188,7 +1206,7 @@ class RandomSampler(ObsSampler):
             probability = probability / probability.sum()
 
         # Sample random indices using the probability distribution:
-        flat_idx = np.random.choice(mask.size, size=n_samples, p=probability.values.ravel())
+        flat_idx = rng.choice(mask.size, size=n_samples, p=probability.values.ravel())
         j_random, i_random = np.unravel_index(flat_idx, mask.shape)
         
         return i_random, j_random

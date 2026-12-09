@@ -107,8 +107,7 @@ class DataWriter(abc.ABC):
         self._date_format = date_format
 
         if output_type == "analysis":
-            if chunks is not None:
-                self._chunks = chunks.copy()
+            self._chunks = chunks.copy() if chunks is not None else None
         elif output_type == "climatology":
             self._chunks = {"month": 1}
         else:
@@ -296,6 +295,40 @@ class DataWriter(abc.ABC):
 
         return output_filename
 
+    def _build_variable_encoding(self, ds: xr.Dataset) -> dict:
+        """
+        Build NetCDF4 variable encoding for the given dataset, using float32
+        for floating-point variables, and enabling shuffle and deflate.
+
+        Parameters
+        ----------
+        ds : xarray.Dataset
+            Dataset to build variable encoding for.
+
+        Returns
+        -------
+        dict
+            Dictionary of per-variable encoding suitable for use with `to_netcdf`.
+        """
+        encoding = {}
+        # Iterate over all data variables in the dataset and build encoding:
+        for name, var in ds.data_vars.items():
+            if not np.issubdtype(var.dtype, np.number):
+                continue
+
+            # Default encoding -> zlib compression, shuffle, and deflate level:
+            enc = {"zlib": True, "complevel": 4, "shuffle": True}
+            if np.issubdtype(var.dtype, np.floating):
+                enc["dtype"] = "float32"
+            encoding[name] = enc
+
+        # User-specified encoding in writer_kwargs takes precedence:
+        user_enc = self._writer_kwargs.get("encoding", {})
+        for name, enc in user_enc.items():
+            encoding.setdefault(name, {}).update(enc)
+
+        return encoding
+
 
 # -- DataWriter Implementations -- #
 class NetCDFDataWriter(DataWriter):
@@ -417,10 +450,11 @@ class NetCDFDataWriter(DataWriter):
             ds = ds.chunk(self._chunks)
 
         # -- Write Dataset to NetCDF -- #
-        # Remove existing encoding:
-        ds.encoding.clear()
-        ds.to_netcdf(path=output_filepath, **self._writer_kwargs)
-        logging.info(
+        # Update Dataset & variable encodings:
+        ds = ds.drop_encoding()
+        kwargs = {k: v for k, v in self._writer_kwargs.items() if k != "encoding"}
+        ds.to_netcdf(path=output_filepath, encoding=self._build_variable_encoding(ds), **kwargs)
+        logger.info(
             f"--> Completed: Written output {self._output_type} dataset to NetCDF file: {output_filepath}"
         )
 

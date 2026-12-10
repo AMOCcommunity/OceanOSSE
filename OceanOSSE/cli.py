@@ -8,6 +8,7 @@ Created By: Ollie Tooth (oliver.tooth@noc.ac.uk)
 
 # -- Import dependencies -- #
 import logging
+import os
 import sys
 
 import typer
@@ -64,6 +65,11 @@ def init_logging(log_path: str) -> None:
     # === Validate Inputs === #
     if not isinstance(log_path, str):
         raise TypeError("log_path must be a string.")
+    # Verify log directory exists:
+    log_dir = os.path.dirname(log_path)
+    if log_dir and not os.path.exists(log_dir):
+        os.makedirs(log_dir)
+        logger.info(f"Created logs directory: {log_dir}")
 
     logging.basicConfig(
         format="⦿══⦿  OceanOSSE  ⦿══⦿  ║ %(levelname)10s ║ %(asctime)s ║ %(message)s",

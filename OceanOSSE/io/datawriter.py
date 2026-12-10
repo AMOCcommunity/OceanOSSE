@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import abc
 import logging
+import os
 from typing import Self
 
 import cftime
@@ -254,6 +255,11 @@ class DataWriter(abc.ABC):
             raise TypeError("output_type must be a string.")
         if output_type not in ["climatology", "samples", "analysis"]:
             raise ValueError("output_type must be 'climatology', 'samples' or 'analysis'.")
+
+        # -- Verify Output Directory Exists -- #
+        if not os.path.exists(output_dir):
+            os.makedirs(output_dir)
+            logger.info(f"Created output directory: {output_dir}")
 
         # -- Create Date String for Output Fileapath -- #
         # Define time-limits of output dataset:

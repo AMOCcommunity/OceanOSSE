@@ -120,7 +120,7 @@ vertical_taper = { lengthscale = 500.0, method = "cosine" }
 
 # ========================== Outputs ========================== #
 [outputs]
-output_dir = "/dssgfs01/working/otooth/Software/OceanOSSE/examples/eORCA025_ERA5v1/outputs"
+output_dir = "/dssgfs01/working/atb299/OceanOSSE/examples/eORCA025_ERA5v1/outputs"
 output_name = "eORCA025_ERA5v1"
 date_format = "M"
 chunks = { time_counter = 12 }

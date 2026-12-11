@@ -393,7 +393,7 @@ class IDWRegridder(Regridder):
         if self._vertical_taper is not None:
             ds_obs = apply_vertical_anomaly_taper(
                 data=ds_obs,
-                variables=self._variables,
+                variables=[f"{var}_anom" for var in self._variables],
                 **self._vertical_taper
             )
 
@@ -490,8 +490,8 @@ class KrigingRegridder(Regridder):
         List of variable names to regrid to ocean model grid.
     kwargs : dict, optional
         Additional keyword arguments for the KrigingRegridder, including
-        maximum depth to regrid synthetic observations, `depth_max`,
-        and pyinterp-specific interpolation kwargs, `interp_kwargs`.
+        optional vertical tapering configuration ``vertical_taper`` and
+        pyinterp-specific interpolation kwargs ``interp_kwargs``.
     """
 
     def __init__(
@@ -503,23 +503,24 @@ class KrigingRegridder(Regridder):
         super().__init__(variables=variables, kwargs=kwargs)
 
         # -- Validate Inputs -- #
-        if kwargs.get("depth_max", None) is None:
-            raise ValueError(
-                "Missing `depth_max` entry in [regridding] table of config .toml file."
-            )
-        if not isinstance(kwargs.get("depth_max"), (int, float)):
-            raise TypeError(
-                "Maximum depth `depth_max` must be a float or int."
+        depth_max = self._kwargs.get("depth_max", None)
+        if depth_max is not None:
+            if not isinstance(depth_max, (int, float)):
+                raise TypeError(
+                    "Maximum depth `depth_max` must be a float or int."
                 )
-        self._depth_max = kwargs.get("depth_max")
+            logger.info(
+                "KrigingRegridder operates over the full model depth; `depth_max` is ignored."
+            )
+        self._depth_max = depth_max
 
-        if kwargs.get("vertical_taper", None) is not None and not isinstance(kwargs.get("vertical_taper"), dict):
+        if self._kwargs.get("vertical_taper", None) is not None and not isinstance(self._kwargs.get("vertical_taper"), dict):
             raise TypeError("``vertical_taper`` must be a dictionary or None.")
-        self._vertical_taper = kwargs.get("vertical_taper")
+        self._vertical_taper = self._kwargs.get("vertical_taper")
 
-        if kwargs.get("interp_kwargs", None) is not None and not isinstance(kwargs.get("interp_kwargs"), dict):
+        if self._kwargs.get("interp_kwargs", None) is not None and not isinstance(self._kwargs.get("interp_kwargs"), dict):
             raise TypeError("``interp_kwargs`` must be a dictionary or None.")
-        self._interp_kwargs = kwargs.get("interp_kwargs")
+        self._interp_kwargs = self._kwargs.get("interp_kwargs")
 
 
     @classmethod
@@ -603,7 +604,7 @@ class KrigingRegridder(Regridder):
         if self._vertical_taper is not None:
             ds_obs = apply_vertical_anomaly_taper(
                 data=ds_obs,
-                variables=self._variables,
+                variables=[f"{var}_anom" for var in self._variables],
                 **self._vertical_taper
             )
 
@@ -621,12 +622,10 @@ class KrigingRegridder(Regridder):
 
         logger.info("Completed: Loaded synthetic profiles and model grid data.")
 
-        # -- Inverse Distance Weighted (IDW) Interpolation -- #
+        # -- Kriging Interpolation -- #
         # Identify unique analysis times:
         times = np.unique(prof_times)
-
-        # Determine maximum depth level to regrid:
-        k_max = np.where(ds_mdl["depth"] <= self._depth_max)[0][-1] + 1
+        n_lev = ds_mdl["lev"].size
 
         # Initialise output Dataset:
         ds_out = xr.Dataset()
@@ -634,7 +633,7 @@ class KrigingRegridder(Regridder):
         # Iterate over each variable to regrid:
         for var in self._variables:
             logger.info(f"In Progress: Regridding variable `{var}` using pyinterp.kriging()")
-            shape = (len(times), ds_mdl["lev"].size, ds_mdl["j"].size, ds_mdl["i"].size)
+            shape = (len(times), n_lev, ds_mdl["j"].size, ds_mdl["i"].size)
             ds_out[f"{var}_anom_regrid"] = xr.DataArray(
                 np.full(shape, 0.0, dtype=ds_mdl[var].dtype),
                 dims=("time", "lev", "j", "i"),
@@ -658,11 +657,19 @@ class KrigingRegridder(Regridder):
                 lats = prof_lats[time_mask]
                 coords = np.vstack((lons, lats)).T
 
-                # Perform IDW interpolation at each vertical level:
-                for k in range(k_max):
+                # Perform Kriging interpolation at every vertical level (full depth):
+                for k in range(n_lev):
                     # Select profile values at chosen vertical level:
                     data = prof_values[var][time_mask, k]
                     nan_mask = ~np.isnan(data)
+
+                    if not np.any(nan_mask):
+                        ds_out[f"{var}_anom_regrid"].data[n, k, :, :] = np.where(
+                            ds_mdl["mask"][k, :, :],
+                            0.0,
+                            np.nan,
+                        )
+                        continue
 
                     # Define R-tree configured with ECEF geodetic system:
                     mesh = pyinterp.RTree3D(spheroid=geographic.Spheroid())
@@ -682,6 +689,6 @@ class KrigingRegridder(Regridder):
                                                                              np.nan
                                                                              )
 
-        logger.info(f"Completed: Regridded variable `{var}` using pyinterp.kriging()")
+            logger.info(f"Completed: Regridded variable `{var}` using pyinterp.kriging()")
 
         return ds_out

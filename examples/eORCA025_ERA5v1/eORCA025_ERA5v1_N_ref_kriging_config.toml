@@ -116,6 +116,7 @@ seed = 43
 name = "Kriging"
 
 [regridding.regridder_kwargs]
+basin_mask = "atlmsk"
 vertical_taper = { lengthscale = 500.0, method = "cosine" }
 interp_kwargs = { k=20, radius=1200000.0, covariance_model="matern_32", lambda_=400000.0, sigma=1.0, nugget=0.25, num_threads=0 }
 

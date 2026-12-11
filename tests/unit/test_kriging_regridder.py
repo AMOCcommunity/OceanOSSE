@@ -207,3 +207,104 @@ def test_random_sampler_depth_max_with_kriging_and_taper():
 
     # 5000 m (all bathymetry): NaN everywhere
     assert np.all(np.isnan(out[5]))
+
+
+def test_kriging_basin_masking_blocks_cross_barrier_bleeding(tmp_path):
+    from OceanOSSE.gridding.basin_mask import build_basin_mask, compute_basin_labels
+
+    # 1x5 grid (lat=0, lon=-2..2) with a land cell at j=0, i=2 separating west (i=0,1) and east (i=3,4)
+    ny, nx = 3, 5
+    lons_1d = np.array([-2.0, -1.0, 0.0, 1.0, 2.0])
+    lats_1d = np.array([10.0, 11.0, 12.0])
+    lon2d, lat2d = np.meshgrid(lons_1d, lats_1d)
+
+    mask = np.ones((2, ny, nx), dtype=bool)
+    mask[:, :, 2] = False  # vertical land barrier at i=2
+
+    # Static basin masks (e.g., atlmsk on west, pacmsk on east, even if level 0 is connected in another test)
+    west_msk = np.zeros((ny, nx), dtype=np.int8)
+    west_msk[:, :2] = 1
+    east_msk = np.zeros((ny, nx), dtype=np.int8)
+    east_msk[:, 3:] = 1
+
+    ds_mdl = xr.Dataset(
+        data_vars={
+            "thetao": (("time", "lev", "j", "i"), np.zeros((1, 2, ny, nx), dtype=np.float64)),
+            "mask": (("lev", "j", "i"), mask),
+            "west_msk": (("j", "i"), west_msk),
+            "east_msk": (("j", "i"), east_msk),
+        },
+        coords={
+            "time": np.array(["2015-01-15"], dtype="datetime64[ns]"),
+            "lev": np.arange(2),
+            "depth": ("lev", np.array([10.0, 100.0])),
+            "lat": (("j", "i"), lat2d),
+            "lon": (("j", "i"), lon2d),
+        },
+    )
+    ds_mdl["basin_mask"] = build_basin_mask(ds_mdl, ["west_msk", "east_msk"])
+
+    # Observation ONLY in the west basin (j=1, i=0), radius=1000 km easily spans across i=2 to east basin
+    ds_obs = xr.Dataset(
+        data_vars={"thetao_anom": (("profile_id", "lev"), np.array([[2.0, 2.0]]))},
+        coords={
+            "profile_id": np.array([0]),
+            "lev": np.arange(2),
+            "depth": ("lev", np.array([10.0, 100.0])),
+            "lon": ("profile_id", np.array([-2.0])),
+            "lat": ("profile_id", np.array([11.0])),
+            "j": ("profile_id", np.array([1])),
+            "i": ("profile_id", np.array([0])),
+            "analysis_time": ("profile_id", np.array(["2015-01-15"], dtype="datetime64[ns]")),
+        },
+    )
+
+    interp_kwargs = {
+        "k": 5,
+        "radius": 1000e3,
+        "covariance_model": "matern_32",
+        "lambda_": 500e3,
+        "sigma": 1.0,
+        "nugget": 0.1,
+        "num_threads": 1,
+    }
+
+    # Mode 1: connected components only (periodic_x=False so i=0 and i=4 don't wrap)
+    regridder_cc = KrigingRegridder(
+        variables=["thetao"],
+        kwargs={"periodic_x": False, "interp_kwargs": interp_kwargs},
+    )
+    out_cc = regridder_cc.regrid(ds_obs=ds_obs, ds_mdl=ds_mdl)["thetao_anom_regrid"].isel(time=0).values
+    assert np.all(out_cc[:, :, :2] > 0.5)
+    assert np.all(np.isnan(out_cc[:, :, 2]))
+    assert np.all(out_cc[:, :, 3:] == 0.0)  # no bleeding across barrier!
+
+    # Mode 2: generated on the fly from separate masks + saved to NetCDF
+    out_nc = str(tmp_path / "generated_basin_mask.nc")
+    regridder_list = KrigingRegridder(
+        variables=["thetao"],
+        kwargs={
+            "basin_mask": ["west_msk", "east_msk"],
+            "basin_mask_output": out_nc,
+            "interp_kwargs": interp_kwargs,
+        },
+    )
+    out_list = regridder_list.regrid(ds_obs=ds_obs, ds_mdl=ds_mdl)["thetao_anom_regrid"].isel(time=0).values
+    assert np.all(out_list[:, :, :2] > 0.5)
+    assert np.all(out_list[:, :, 3:] == 0.0)
+    with xr.open_dataset(out_nc) as ds_saved:
+        assert "basin_mask" in ds_saved
+        assert np.array_equal(ds_saved["basin_mask"].values, ds_mdl["basin_mask"].values)
+
+    # Mode 3: reading precomputed basin_mask variable
+    regridder_str = KrigingRegridder(
+        variables=["thetao"],
+        kwargs={"basin_mask": "basin_mask", "interp_kwargs": interp_kwargs},
+    )
+    out_str = regridder_str.regrid(ds_obs=ds_obs, ds_mdl=ds_mdl)["thetao_anom_regrid"].isel(time=0).values
+    assert np.allclose(out_str, out_list, equal_nan=True)
+
+    # Periodic x-wrap check: with periodic_x=True and no static mask, i=0 and i=4 share a label
+    labels_wrap = compute_basin_labels(mask, periodic_x=True)
+    assert labels_wrap[0, 1, 0] == labels_wrap[0, 1, 4]
+    assert labels_wrap[0, 1, 2] == 0

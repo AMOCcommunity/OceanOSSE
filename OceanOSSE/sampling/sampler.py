@@ -468,31 +468,6 @@ class ObsSampler(abc.ABC):
 
         return ds
 
-    @staticmethod
-    def _apply_depth_mask(ds_obs: xr.Dataset, depth_max: float) -> xr.Dataset:
-        """
-        Mask synthetic profile observations below ``depth_max``.
-
-        Wet ocean cells deeper than ``depth_max`` are set to ``0.0`` for
-        anomaly variables (``*_anom``) so downstream vertical anomaly tapering
-        can spread into them, and set to climatology (if present) for full
-        variables. Land/bathymetry ``NaN`` masks are preserved.
-        """
-        within_depth = ds_obs["depth"] <= depth_max
-        ds_out = ds_obs.copy()
-
-        for name, da in ds_obs.data_vars.items():
-            if "lev" not in da.dims:
-                continue
-            if name.endswith("_anom"):
-                zero = da.dtype.type(0.0) if np.issubdtype(da.dtype, np.floating) else 0.0
-                ds_out[name] = xr.where((~within_depth) & da.notnull(), zero, da).transpose(*da.dims)
-            elif f"{name}_climatology" in ds_obs:
-                clim = ds_obs[f"{name}_climatology"]
-                ds_out[name] = xr.where((~within_depth) & da.notnull(), clim, da).transpose(*da.dims)
-
-        return ds_out
-
     def sample(self, ds_mdl: xr.Dataset) -> xr.Dataset:
         """
         Perform sampling pipeline for chosen ocean observing platform.
@@ -515,11 +490,6 @@ class ObsSampler(abc.ABC):
 
         # -- Apply error kernels sequentially to the synthetic observations -- #
         ds_obs = self.apply_errors(ds_sampled)
-
-        # -- Mask synthetic observations below depth_max -- #
-        depth_max = getattr(self, "_depth_max", None)
-        if depth_max is not None:
-            ds_obs = self._apply_depth_mask(ds_obs=ds_obs, depth_max=depth_max)
 
         return ds_obs
 
@@ -584,7 +554,6 @@ class NearestNeighbourSampler(ObsSampler):
                  start_date: str | None = None,
                  end_date: str | None = None,
                  bbox: list[float] | None = None,
-                 depth_max: float | None = None,
                  ):
         # -- Validate Inputs -- #
         if error_kernels is not None:
@@ -601,11 +570,6 @@ class NearestNeighbourSampler(ObsSampler):
             raise TypeError("``end_date`` must be a string (YYYY-MM-DD) or None.")
         if bbox is not None and not (isinstance(bbox, list) and len(bbox) == 4):
             raise TypeError("``bbox`` must be a list of length 4 [min_lon, min_lat, max_lon, max_lat].")
-        if depth_max is not None:
-            if isinstance(depth_max, bool) or not isinstance(depth_max, (int, float)):
-                raise TypeError("``depth_max`` must be a float, int, or None.")
-            if depth_max <= 0:
-                raise ValueError("``depth_max`` must be strictly positive.")
 
         # -- Initialise ObsSampler -- #
         super().__init__(error_kernels=error_kernels)
@@ -614,7 +578,6 @@ class NearestNeighbourSampler(ObsSampler):
         self._start_date = start_date
         self._end_date = end_date
         self._bbox = bbox
-        self._depth_max = float(depth_max) if depth_max is not None else None
 
     @classmethod
     def from_config(cls, config: dict) -> Self:
@@ -658,17 +621,11 @@ class NearestNeighbourSampler(ObsSampler):
             logger.info(
                 "Missing `bbox` entry in [sampling.sampler_kwargs] in config .toml file -> default is None."
             )
-        depth_max = sampler_kwargs.get("depth_max", None)
-        if depth_max is None:
-            logger.info(
-                "Missing `depth_max` entry in [sampling.sampler_kwargs] in config .toml file -> default is None."
-            )
 
         return cls(error_kernels=error_kernels or None,
                    start_date=start_date,
                    end_date=end_date,
                    bbox=bbox,
-                   depth_max=depth_max,
                    )
 
 
@@ -764,11 +721,6 @@ class NearestNeighbourSampler(ObsSampler):
 
         # -- Apply error kernels sequentially to the synthetic observations -- #
         ds_obs = self.apply_errors(ds_sampled)
-
-        # -- Mask synthetic observations below depth_max -- #
-        depth_max = getattr(self, "_depth_max", None)
-        if depth_max is not None:
-            ds_obs = self._apply_depth_mask(ds_obs=ds_obs, depth_max=depth_max)
 
         return ds_obs
 
@@ -947,7 +899,6 @@ class RandomSampler(ObsSampler):
                  end_date: str | None = None,
                  bbox: list[float] | None = None,
                  sampling_mask: str | None = None,
-                 depth_max: float | None = None,
                  seed: int | None = None,
                  ):
         # -- Validate Inputs -- #
@@ -987,13 +938,6 @@ class RandomSampler(ObsSampler):
         if not isinstance(sampling_mask, str) and sampling_mask is not None:
             raise TypeError("``sampling_mask`` must be a string or None.")
         self._sampling_mask = sampling_mask
-
-        if depth_max is not None:
-            if isinstance(depth_max, bool) or not isinstance(depth_max, (int, float)):
-                raise TypeError("``depth_max`` must be a float, int, or None.")
-            if depth_max <= 0:
-                raise ValueError("``depth_max`` must be strictly positive.")
-        self._depth_max = float(depth_max) if depth_max is not None else None
 
         if not isinstance(seed, int) and seed is not None:
             raise TypeError("``seed`` must be an int or None.")
@@ -1059,11 +1003,6 @@ class RandomSampler(ObsSampler):
             sampling_mask = None
 
         bbox = sampler_kwargs.get("bbox", None)
-        depth_max = sampler_kwargs.get("depth_max", None)
-        if depth_max is None:
-            logger.info(
-                "Missing `depth_max` entry in [sampling.sampler_kwargs] in config .toml file -> default is None."
-            )
         seed = sampler_kwargs.get("seed", None)
 
         return cls(error_kernels=error_kernels or None,
@@ -1073,7 +1012,6 @@ class RandomSampler(ObsSampler):
                    end_date=end_date,
                    bbox=bbox,
                    sampling_mask=sampling_mask,
-                   depth_max=depth_max,
                    seed=seed,
                    )
 
@@ -1227,11 +1165,6 @@ class RandomSampler(ObsSampler):
 
         # -- Apply error kernels sequentially to the synthetic observations -- #
         ds_obs = self.apply_errors(ds_obs=ds_obs)
-
-        # -- Mask synthetic observations below depth_max -- #
-        depth_max = getattr(self, "_depth_max", None)
-        if depth_max is not None:
-            ds_obs = self._apply_depth_mask(ds_obs=ds_obs, depth_max=depth_max)
 
         return ds_obs
 

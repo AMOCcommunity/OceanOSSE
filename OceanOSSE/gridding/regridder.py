@@ -19,6 +19,12 @@ import xarray as xr
 from pyinterp.geometry import geographic
 from tqdm import tqdm
 
+from OceanOSSE.gridding.basin_mask import (
+    build_basin_mask,
+    compute_basin_labels,
+    resolve_obs_grid_indices,
+    save_basin_mask,
+)
 from OceanOSSE.gridding.vertical_anomaly_taper import apply_vertical_anomaly_taper
 
 logger = logging.getLogger(__name__)
@@ -522,6 +528,29 @@ class KrigingRegridder(Regridder):
             raise TypeError("``interp_kwargs`` must be a dictionary or None.")
         self._interp_kwargs = self._kwargs.get("interp_kwargs")
 
+        basin_mask = self._kwargs.get("basin_mask", None)
+        if basin_mask is not None and not (
+            isinstance(basin_mask, str)
+            or (isinstance(basin_mask, (list, tuple)) and all(isinstance(v, str) for v in basin_mask))
+        ):
+            raise TypeError("``basin_mask`` must be a variable name, a list of variable names, or None.")
+        self._basin_mask = basin_mask
+
+        connected_components = self._kwargs.get("connected_components", True)
+        if not isinstance(connected_components, bool):
+            raise TypeError("``connected_components`` must be a bool.")
+        self._connected_components = connected_components
+
+        periodic_x = self._kwargs.get("periodic_x", True)
+        if not isinstance(periodic_x, bool):
+            raise TypeError("``periodic_x`` must be a bool.")
+        self._periodic_x = periodic_x
+
+        basin_mask_output = self._kwargs.get("basin_mask_output", None)
+        if basin_mask_output is not None and not isinstance(basin_mask_output, str):
+            raise TypeError("``basin_mask_output`` must be a string path or None.")
+        self._basin_mask_output = basin_mask_output
+
 
     @classmethod
     def from_config(cls, config: dict) -> Self:
@@ -613,6 +642,7 @@ class KrigingRegridder(Regridder):
         prof_lats = ds_obs["lat"].values
         prof_times = ds_obs["analysis_time"].values
         prof_values = {var: ds_obs[f"{var}_anom"].values for var in self._variables}
+        prof_j, prof_i = resolve_obs_grid_indices(ds_obs=ds_obs, ds_mdl=ds_mdl)
 
         # -- Load Model Grid Data -- #
         grid_lons = ds_mdl["lon"].values.flatten()
@@ -620,7 +650,29 @@ class KrigingRegridder(Regridder):
         grid_coords = np.vstack((grid_lons, grid_lats)).T
         grid_shape = ds_mdl["lon"].shape
 
-        logger.info("Completed: Loaded synthetic profiles and model grid data.")
+        # -- Precompute WOA-style Basin Labels -- #
+        if isinstance(self._basin_mask, str):
+            if self._basin_mask not in ds_mdl:
+                raise KeyError(
+                    f"Basin mask variable {self._basin_mask!r} not found in ds_mdl."
+                )
+            static_basin_mask = ds_mdl[self._basin_mask].values
+        elif isinstance(self._basin_mask, (list, tuple)):
+            da_basin = build_basin_mask(ds=ds_mdl, mask_vars=self._basin_mask)
+            if self._basin_mask_output is not None:
+                save_basin_mask(da_basin, self._basin_mask_output)
+            static_basin_mask = da_basin.values
+        else:
+            static_basin_mask = None
+
+        basin_labels = compute_basin_labels(
+            mask_3d=ds_mdl["mask"].values,
+            static_basin_mask=static_basin_mask,
+            connected_components=self._connected_components,
+            periodic_x=self._periodic_x,
+        )
+
+        logger.info("Completed: Loaded synthetic profiles, model grid data, and basin labels.")
 
         # -- Kriging Interpolation -- #
         # Identify unique analysis times:
@@ -656,38 +708,47 @@ class KrigingRegridder(Regridder):
                 lons = prof_lons[time_mask]
                 lats = prof_lats[time_mask]
                 coords = np.vstack((lons, lats)).T
+                obs_j = prof_j[time_mask]
+                obs_i = prof_i[time_mask]
 
                 # Perform Kriging interpolation at every vertical level (full depth):
                 for k in range(n_lev):
                     # Select profile values at chosen vertical level:
                     data = prof_values[var][time_mask, k]
                     nan_mask = ~np.isnan(data)
+                    labels_k = basin_labels[k]
+                    labels_k_flat = labels_k.ravel()
 
-                    if not np.any(nan_mask):
-                        ds_out[f"{var}_anom_regrid"].data[n, k, :, :] = np.where(
-                            ds_mdl["mask"][k, :, :],
-                            0.0,
-                            np.nan,
-                        )
-                        continue
-
-                    # Define R-tree configured with ECEF geodetic system:
-                    mesh = pyinterp.RTree3D(spheroid=geographic.Spheroid())
-                    # Add sparse synthetic profiles, excluding NaNs values:
-                    mesh.packing(coords[nan_mask, :], data[nan_mask])
-
-                    # Perform Kriging interpolation onto target ocean model grid:
-                    result, _ = pyinterp.kriging(
-                        mesh,
-                        grid_coords,
-                        **self._interp_kwargs
+                    out_k = np.ascontiguousarray(
+                        np.where(ds_mdl["mask"][k, :, :].values, 0.0, np.nan),
+                        dtype=ds_mdl[var].dtype,
                     )
 
-                    # Apply land-sea mask to regridded field:
-                    ds_out[f"{var}_anom_regrid"].data[n, k, :, :] = np.where(ds_mdl["mask"][k, :, :],
-                                                                             result.reshape(grid_shape),
-                                                                             np.nan
-                                                                             )
+                    if np.any(nan_mask):
+                        obs_labels = labels_k[obs_j, obs_i]
+                        active_basins = np.unique(obs_labels[nan_mask])
+                        active_basins = active_basins[active_basins > 0]
+
+                        for basin_id in active_basins:
+                            obs_in_basin = nan_mask & (obs_labels == basin_id)
+                            target_mask = labels_k_flat == basin_id
+                            if not np.any(target_mask):
+                                continue
+
+                            # Define R-tree configured with ECEF geodetic system:
+                            mesh = pyinterp.RTree3D(spheroid=geographic.Spheroid())
+                            # Add sparse synthetic profiles for this basin only:
+                            mesh.packing(coords[obs_in_basin, :], data[obs_in_basin])
+
+                            # Perform Kriging interpolation onto this basin's wet grid points:
+                            result, _ = pyinterp.kriging(
+                                mesh,
+                                grid_coords[target_mask],
+                                **self._interp_kwargs
+                            )
+                            out_k.ravel()[target_mask] = result
+
+                    ds_out[f"{var}_anom_regrid"].data[n, k, :, :] = out_k
 
             logger.info(f"Completed: Regridded variable `{var}` using pyinterp.kriging()")
 

@@ -308,3 +308,176 @@ def test_kriging_basin_masking_blocks_cross_barrier_bleeding(tmp_path):
     labels_wrap = compute_basin_labels(mask, periodic_x=True)
     assert labels_wrap[0, 1, 0] == labels_wrap[0, 1, 4]
     assert labels_wrap[0, 1, 2] == 0
+
+
+def test_kriging_full_field_obs_weight_and_convective_adjustment():
+    import gsw
+
+    depths = [10.0, 100.0, 500.0]
+    n_lev, ny, nx = 3, 3, 3
+    lon2d, lat2d = np.meshgrid(np.linspace(-20.0, -18.0, nx), np.linspace(30.0, 32.0, ny))
+
+    mask = np.ones((n_lev, ny, nx), dtype=bool)
+    mask[:, 0, 0] = False
+    thkcello = np.broadcast_to(np.array([20.0, 100.0, 400.0])[:, None, None], (n_lev, ny, nx)).copy()
+
+    # 2 input 5-day timestamps in January, with a single monthly analysis_time
+    mdl_times = np.array(["2015-01-03", "2015-01-08"], dtype="datetime64[ns]")
+    t_clim = np.full((2, n_lev, ny, nx), 10.0, dtype=np.float64)
+    s_clim = np.full((2, n_lev, ny, nx), 35.0, dtype=np.float64)
+    for k in range(n_lev):
+        t_clim[:, k, ~mask[k]] = np.nan
+        s_clim[:, k, ~mask[k]] = np.nan
+
+    ds_mdl = xr.Dataset(
+        data_vars={
+            "thetao_con": (("time", "lev", "j", "i"), t_clim.copy()),
+            "so_abs": (("time", "lev", "j", "i"), s_clim.copy()),
+            "thetao_con_climatology": (("time", "lev", "j", "i"), t_clim),
+            "so_abs_climatology": (("time", "lev", "j", "i"), s_clim),
+            "mask": (("lev", "j", "i"), mask),
+            "thkcello": (("lev", "j", "i"), thkcello),
+        },
+        coords={
+            "time": mdl_times,
+            "month": ("time", np.array([1, 1])),
+            "lev": np.arange(n_lev),
+            "depth": ("lev", np.array(depths, dtype=np.float64)),
+            "lat": (("j", "i"), lat2d),
+            "lon": (("j", "i"), lon2d),
+        },
+    )
+
+    # Create a surface cold anomaly (-4 C -> denser water over lighter water)
+    t_anom = np.array([[-4.0, 0.0, 0.0], [-4.0, 0.0, 0.0]], dtype=np.float64)
+    s_anom = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
+    ds_obs = xr.Dataset(
+        data_vars={
+            "thetao_con_anom": (("profile_id", "lev"), t_anom),
+            "so_abs_anom": (("profile_id", "lev"), s_anom),
+        },
+        coords={
+            "profile_id": np.array([0, 1]),
+            "lev": np.arange(n_lev),
+            "depth": ("lev", np.array(depths, dtype=np.float64)),
+            "lon": ("profile_id", np.array([-19.0, -18.5])),
+            "lat": ("profile_id", np.array([31.0, 31.5])),
+            "j": ("profile_id", np.array([1, 2])),
+            "i": ("profile_id", np.array([1, 2])),
+            "analysis_time": ("profile_id", np.array(["2015-01-01", "2015-01-01"], dtype="datetime64[ns]")),
+        },
+    )
+
+    regridder = KrigingRegridder(
+        variables=["thetao_con", "so_abs"],
+        kwargs={
+            "output_obs_weight": True,
+            "convective_adjustment": True,
+            "interp_kwargs": {
+                "k": 2,
+                "radius": 500e3,
+                "covariance_model": "matern_32",
+                "lambda_": 300e3,
+                "sigma": 1.0,
+                "nugget": 0.05,
+                "num_threads": 1,
+            },
+        },
+    )
+    ds_out = regridder.regrid(ds_obs=ds_obs, ds_mdl=ds_mdl)
+
+    # 1. Full fields and obs_weight exist with monthly time dimension
+    assert "thetao_con_regrid" in ds_out
+    assert "so_abs_regrid" in ds_out
+    assert "thetao_con_obs_weight" in ds_out
+    assert ds_out["thetao_con_regrid"].shape == (1, n_lev, ny, nx)
+
+    # 2. Observation weight is high (> 0.5) near obs on wet cells and NaN on land
+    w = ds_out["thetao_con_obs_weight"].isel(time=0).values
+    assert np.isnan(w[:, 0, 0]).all()
+    assert np.all(w[:, 1, 1] > 0.5)
+
+    # 3. Convective adjustment removed the static density inversion at (j=1, i=1)
+    ct_col = ds_out["thetao_con_regrid"].isel(time=0, j=1, i=1).values
+    sa_col = ds_out["so_abs_regrid"].isel(time=0, j=1, i=1).values
+    p_col = gsw.p_from_z(-np.array(depths), lat2d[1, 1])
+    rho_upper = gsw.density.rho(sa_col[:-1], ct_col[:-1], p_col[1:])
+    rho_lower = gsw.density.rho(sa_col[1:], ct_col[1:], p_col[1:])
+    assert np.all(rho_upper <= rho_lower + 1e-10)
+
+    # 4. Anomaly and full field remain consistent
+    assert np.allclose(
+        ds_out["thetao_con_regrid"].isel(time=0).values - t_clim[0],
+        ds_out["thetao_con_anom_regrid"].isel(time=0).values,
+        equal_nan=True,
+    )
+
+
+def test_kriging_two_scale_residual_pass():
+    ny, nx = 3, 6
+    lons_1d = np.linspace(-20.0, -10.0, nx)
+    lats_1d = np.linspace(30.0, 32.0, ny)
+    lon2d, lat2d = np.meshgrid(lons_1d, lats_1d)
+    mask = np.ones((1, ny, nx), dtype=bool)
+
+    ds_mdl = xr.Dataset(
+        data_vars={
+            "thetao": (("time", "lev", "j", "i"), np.zeros((1, 1, ny, nx), dtype=np.float64)),
+            "mask": (("lev", "j", "i"), mask),
+        },
+        coords={
+            "time": np.array(["2015-01-15"], dtype="datetime64[ns]"),
+            "lev": np.array([0]),
+            "depth": ("lev", np.array([10.0])),
+            "lat": (("j", "i"), lat2d),
+            "lon": (("j", "i"), lon2d),
+        },
+    )
+
+    # Broad +1.0 background with a sharp +3.0 peak at (-20, 31)
+    ds_obs = xr.Dataset(
+        data_vars={"thetao_anom": (("profile_id", "lev"), np.array([[3.0], [1.0], [1.0]]))},
+        coords={
+            "profile_id": np.array([0, 1, 2]),
+            "lev": np.array([0]),
+            "depth": ("lev", np.array([10.0])),
+            "lon": ("profile_id", np.array([-20.0, -18.0, -14.0])),
+            "lat": ("profile_id", np.array([31.0, 31.0, 31.0])),
+            "j": ("profile_id", np.array([1, 1, 1])),
+            "i": ("profile_id", np.array([0, 1, 3])),
+            "analysis_time": ("profile_id", np.array(["2015-01-15"] * 3, dtype="datetime64[ns]")),
+        },
+    )
+
+    pass1 = {
+        "k": 3,
+        "radius": 1500e3,
+        "covariance_model": "matern_12",
+        "lambda_": 600e3,
+        "sigma": 1.0,
+        "nugget": 0.4,
+        "num_threads": 1,
+    }
+    pass2 = {
+        "k": 3,
+        "radius": 300e3,  # tighter than 1500 km -> far east cells are outside pass2 radius
+        "covariance_model": "matern_12",
+        "lambda_": 150e3,
+        "sigma": 1.0,
+        "nugget": 0.05,
+        "num_threads": 1,
+    }
+
+    r1 = KrigingRegridder(variables=["thetao"], kwargs={"interp_kwargs": pass1})
+    r2 = KrigingRegridder(
+        variables=["thetao"],
+        kwargs={"interp_kwargs": pass1, "pass2_interp_kwargs": pass2},
+    )
+    out1 = r1.regrid(ds_obs=ds_obs, ds_mdl=ds_mdl)["thetao_anom_regrid"].isel(time=0, lev=0).values
+    out2 = r2.regrid(ds_obs=ds_obs, ds_mdl=ds_mdl)["thetao_anom_regrid"].isel(time=0, lev=0).values
+
+    # Pass 2 sharpens the local peak at (j=1, i=0) closer to 3.0
+    assert out2[1, 0] > out1[1, 0]
+    # Far east cell (j=1, i=5, outside pass2 radius) retains Pass 1 value instead of NaN
+    assert np.isfinite(out2[1, 5])
+    assert np.isclose(out2[1, 5], out1[1, 5])

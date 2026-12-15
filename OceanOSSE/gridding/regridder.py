@@ -13,6 +13,7 @@ import abc
 import logging
 from typing import Self
 
+import gsw
 import numpy as np
 import pyinterp
 import xarray as xr
@@ -25,6 +26,7 @@ from OceanOSSE.gridding.basin_mask import (
     resolve_obs_grid_indices,
     save_basin_mask,
 )
+from OceanOSSE.gridding.convective_adjustment import apply_convective_adjustment
 from OceanOSSE.gridding.vertical_anomaly_taper import apply_vertical_anomaly_taper
 
 logger = logging.getLogger(__name__)
@@ -551,6 +553,21 @@ class KrigingRegridder(Regridder):
             raise TypeError("``basin_mask_output`` must be a string path or None.")
         self._basin_mask_output = basin_mask_output
 
+        output_obs_weight = self._kwargs.get("output_obs_weight", False)
+        if not isinstance(output_obs_weight, bool):
+            raise TypeError("``output_obs_weight`` must be a bool.")
+        self._output_obs_weight = output_obs_weight
+
+        convective_adjustment = self._kwargs.get("convective_adjustment", False)
+        if not isinstance(convective_adjustment, (bool, dict)):
+            raise TypeError("``convective_adjustment`` must be a bool or dict.")
+        self._convective_adjustment = convective_adjustment
+
+        pass2_interp_kwargs = self._kwargs.get("pass2_interp_kwargs", None)
+        if pass2_interp_kwargs is not None and not isinstance(pass2_interp_kwargs, dict):
+            raise TypeError("``pass2_interp_kwargs`` must be a dictionary or None.")
+        self._pass2_interp_kwargs = pass2_interp_kwargs
+
 
     @classmethod
     def from_config(cls, config: dict) -> Self:
@@ -589,7 +606,113 @@ class KrigingRegridder(Regridder):
 
         return cls(variables=variables, kwargs=regridder_kwargs)
 
-    
+    @staticmethod
+    def _align_climatology(
+        ds_mdl: xr.Dataset,
+        var: str,
+        times: np.ndarray,
+    ) -> xr.DataArray | None:
+        """Align ``{var}_climatology`` in ``ds_mdl`` to the target ``times``."""
+        clim_name = f"{var}_climatology"
+        if clim_name not in ds_mdl:
+            logger.debug(
+                f"Climatology variable {clim_name!r} not in ds_mdl; skipping `{var}_regrid` reconstruction."
+            )
+            return None
+
+        da_clim = ds_mdl[clim_name]
+        if "month" in da_clim.coords and "time" in da_clim.dims:
+            target_months = xr.DataArray(times, dims="time").dt.month.values
+            clim_months = da_clim["month"].values
+            # Pick a single time index per target month so Dask only loads the needed slices.
+            idx_for_month: dict[int, int] = {}
+            for m in np.unique(target_months):
+                matches = np.flatnonzero(clim_months == m)
+                if len(matches) == 0:
+                    raise KeyError(f"Month {int(m)} not found in {clim_name!r}.")
+                idx_for_month[int(m)] = int(matches[0])
+            sel_indices = [idx_for_month[int(m)] for m in target_months]
+            aligned = da_clim.isel(time=sel_indices).load()
+            if "month" in aligned.coords:
+                aligned = aligned.drop_vars("month")
+            return aligned.assign_coords(time=times)
+
+        if "time" in da_clim.dims:
+            return da_clim.sel(time=times, method="nearest").assign_coords(time=times).load()
+
+        return da_clim.load()
+
+    def _apply_convective_adjustment_step(
+        self,
+        ds_out: xr.Dataset,
+        ds_mdl: xr.Dataset,
+        aligned_clims: dict[str, xr.DataArray | None],
+    ) -> xr.Dataset:
+        """Apply optional post-kriging convective adjustment to reconstructed T/S."""
+        cfg = self._convective_adjustment
+        if isinstance(cfg, dict):
+            if not cfg.get("enabled", True):
+                return ds_out
+            temp_var = cfg.get("temp_var")
+            sal_var = cfg.get("sal_var")
+        else:
+            if not cfg:
+                return ds_out
+            temp_var = next((v for v in self._variables if v.startswith("thetao")), None)
+            sal_var = next((v for v in self._variables if v.startswith("so")), None)
+
+        if temp_var is None or sal_var is None:
+            raise ValueError(
+                "convective_adjustment requires temperature and salinity variables "
+                "(e.g. `thetao_con` and `so_abs`, or `temp_var`/`sal_var` in config)."
+            )
+        if f"{temp_var}_regrid" not in ds_out or f"{sal_var}_regrid" not in ds_out:
+            raise ValueError(
+                f"convective_adjustment requires reconstructed `{temp_var}_regrid` and `{sal_var}_regrid`."
+            )
+        if "thkcello" not in ds_mdl:
+            raise KeyError("convective_adjustment requires `thkcello` in ds_mdl.")
+
+        p_vals = gsw.p_from_z(
+            -ds_mdl["depth"].values[:, None, None],
+            ds_mdl["lat"].values[None, :, :],
+        )
+        p_da = xr.DataArray(p_vals, dims=("lev", "j", "i"))
+
+        sa_dims = ds_out[f"{sal_var}_regrid"].dims
+        ct_dims = ds_out[f"{temp_var}_regrid"].dims
+        sa_adj, ct_adj = apply_convective_adjustment(
+            SA=ds_out[f"{sal_var}_regrid"],
+            CT=ds_out[f"{temp_var}_regrid"],
+            p=p_da,
+            h=ds_mdl["thkcello"],
+            dim="lev",
+        )
+        ds_out[f"{sal_var}_regrid"] = sa_adj.transpose(*sa_dims).astype(
+            ds_out[f"{sal_var}_regrid"].dtype
+        )
+        ds_out[f"{temp_var}_regrid"] = ct_adj.transpose(*ct_dims).astype(
+            ds_out[f"{temp_var}_regrid"].dtype
+        )
+
+        if aligned_clims.get(sal_var) is not None:
+            ds_out[f"{sal_var}_anom_regrid"] = (
+                (ds_out[f"{sal_var}_regrid"] - aligned_clims[sal_var])
+                .transpose(*ds_out[f"{sal_var}_anom_regrid"].dims)
+                .astype(ds_out[f"{sal_var}_anom_regrid"].dtype)
+            )
+        if aligned_clims.get(temp_var) is not None:
+            ds_out[f"{temp_var}_anom_regrid"] = (
+                (ds_out[f"{temp_var}_regrid"] - aligned_clims[temp_var])
+                .transpose(*ds_out[f"{temp_var}_anom_regrid"].dims)
+                .astype(ds_out[f"{temp_var}_anom_regrid"].dtype)
+            )
+
+        logger.info(
+            f"Completed: Applied convective adjustment to `{temp_var}_regrid` and `{sal_var}_regrid`."
+        )
+        return ds_out
+
     def regrid(
         self,
         ds_obs: xr.Dataset,
@@ -681,21 +804,34 @@ class KrigingRegridder(Regridder):
 
         # Initialise output Dataset:
         ds_out = xr.Dataset()
+        aligned_clims: dict[str, xr.DataArray | None] = {}
 
         # Iterate over each variable to regrid:
         for var in self._variables:
             logger.info(f"In Progress: Regridding variable `{var}` using pyinterp.kriging()")
             shape = (len(times), n_lev, ds_mdl["j"].size, ds_mdl["i"].size)
+            base_coords = {
+                "time": times,
+                "depth": ds_mdl["depth"],
+                "lat": ds_mdl["lat"],
+                "lon": ds_mdl["lon"],
+            }
             ds_out[f"{var}_anom_regrid"] = xr.DataArray(
                 np.full(shape, 0.0, dtype=ds_mdl[var].dtype),
                 dims=("time", "lev", "j", "i"),
-                coords={
-                    "time": times,
-                    "depth": ds_mdl["depth"],
-                    "lat": ds_mdl["lat"],
-                    "lon": ds_mdl["lon"]
-                    },
+                coords=base_coords,
                 name=f"{var}_anom_regrid",
+            )
+            if self._output_obs_weight:
+                ds_out[f"{var}_obs_weight"] = xr.DataArray(
+                    np.full(shape, 0.0, dtype=ds_mdl[var].dtype),
+                    dims=("time", "lev", "j", "i"),
+                    coords=base_coords,
+                    name=f"{var}_obs_weight",
+                    attrs={
+                        "long_name": f"EN4-style observation weight for {var}",
+                        "units": "1",
+                    },
                 )
 
             # Iterate over unique time-steps:
@@ -719,10 +855,16 @@ class KrigingRegridder(Regridder):
                     labels_k = basin_labels[k]
                     labels_k_flat = labels_k.ravel()
 
+                    wet_k = ds_mdl["mask"][k, :, :].values
                     out_k = np.ascontiguousarray(
-                        np.where(ds_mdl["mask"][k, :, :].values, 0.0, np.nan),
+                        np.where(wet_k, 0.0, np.nan),
                         dtype=ds_mdl[var].dtype,
                     )
+                    if self._output_obs_weight:
+                        weight_k = np.ascontiguousarray(
+                            np.where(wet_k, 0.0, np.nan),
+                            dtype=ds_mdl[var].dtype,
+                        )
 
                     if np.any(nan_mask):
                         obs_labels = labels_k[obs_j, obs_i]
@@ -735,21 +877,72 @@ class KrigingRegridder(Regridder):
                             if not np.any(target_mask):
                                 continue
 
+                            basin_coords = coords[obs_in_basin, :]
+                            target_coords = grid_coords[target_mask]
+
                             # Define R-tree configured with ECEF geodetic system:
                             mesh = pyinterp.RTree3D(spheroid=geographic.Spheroid())
                             # Add sparse synthetic profiles for this basin only:
-                            mesh.packing(coords[obs_in_basin, :], data[obs_in_basin])
+                            mesh.packing(basin_coords, data[obs_in_basin])
 
                             # Perform Kriging interpolation onto this basin's wet grid points:
                             result, _ = pyinterp.kriging(
                                 mesh,
-                                grid_coords[target_mask],
+                                target_coords,
                                 **self._interp_kwargs
                             )
+
+                            # Optional Pass 2: krige residuals at a finer scale
+                            if self._pass2_interp_kwargs is not None:
+                                pass1_at_obs, _ = pyinterp.kriging(
+                                    mesh,
+                                    basin_coords,
+                                    **self._interp_kwargs
+                                )
+                                pass1_at_obs = np.where(np.isnan(pass1_at_obs), 0.0, pass1_at_obs)
+                                resid = data[obs_in_basin] - pass1_at_obs
+                                mesh2 = pyinterp.RTree3D(spheroid=geographic.Spheroid())
+                                mesh2.packing(basin_coords, resid)
+                                res2, _ = pyinterp.kriging(
+                                    mesh2,
+                                    target_coords,
+                                    **self._pass2_interp_kwargs
+                                )
+                                result = result + np.where(np.isnan(res2), 0.0, res2)
+
                             out_k.ravel()[target_mask] = result
 
+                            if self._output_obs_weight:
+                                w_mesh = pyinterp.RTree3D(spheroid=geographic.Spheroid())
+                                w_mesh.packing(
+                                    basin_coords,
+                                    np.ones(basin_coords.shape[0], dtype=data.dtype),
+                                )
+                                w_result, _ = pyinterp.kriging(
+                                    w_mesh,
+                                    target_coords,
+                                    **self._interp_kwargs,
+                                )
+                                weight_k.ravel()[target_mask] = w_result
+
                     ds_out[f"{var}_anom_regrid"].data[n, k, :, :] = out_k
+                    if self._output_obs_weight:
+                        ds_out[f"{var}_obs_weight"].data[n, k, :, :] = weight_k
+
+            aligned_clim = self._align_climatology(ds_mdl=ds_mdl, var=var, times=times)
+            aligned_clims[var] = aligned_clim
+            if aligned_clim is not None:
+                ds_out[f"{var}_regrid"] = (
+                    ds_out[f"{var}_anom_regrid"] + aligned_clim
+                ).astype(ds_mdl[var].dtype)
+                ds_out[f"{var}_regrid"].name = f"{var}_regrid"
 
             logger.info(f"Completed: Regridded variable `{var}` using pyinterp.kriging()")
+
+        ds_out = self._apply_convective_adjustment_step(
+            ds_out=ds_out,
+            ds_mdl=ds_mdl,
+            aligned_clims=aligned_clims,
+        )
 
         return ds_out

@@ -486,3 +486,42 @@ def test_kriging_two_scale_residual_pass():
     # Far east cell (j=1, i=5, outside pass2 radius) retains Pass 1 value instead of NaN
     assert np.isfinite(out2[1, 5])
     assert np.isclose(out2[1, 5], out1[1, 5])
+
+
+def test_convective_adjustment_batch_matches_columnwise():
+    from OceanOSSE.gridding.convective_adjustment import (
+        _convective_adjustment,
+        apply_convective_adjustment,
+    )
+
+    # 2x2x4: (0,0) all land, (0,1) stable, (1,0) unstable top, (1,1) partial depth unstable
+    sa = np.array(
+        [
+            [[np.nan, np.nan, np.nan, np.nan], [34.5, 34.8, 35.0, 35.1]],
+            [[35.5, 34.8, 35.0, 35.1], [35.2, 34.9, 35.0, np.nan]],
+        ],
+        dtype=np.float64,
+    )
+    ct = np.array(
+        [
+            [[np.nan, np.nan, np.nan, np.nan], [14.0, 12.0, 10.0, 8.0]],
+            [[8.0, 12.0, 10.0, 8.0], [10.0, 12.0, 10.0, np.nan]],
+        ],
+        dtype=np.float64,
+    )
+    p = np.broadcast_to(np.array([10.0, 50.0, 200.0, 500.0]), (2, 2, 4))
+    h = np.broadcast_to(np.array([20.0, 60.0, 200.0, 400.0]), (2, 2, 4))
+
+    sa_da = xr.DataArray(sa.transpose(2, 0, 1), dims=("lev", "j", "i"))
+    ct_da = xr.DataArray(ct.transpose(2, 0, 1), dims=("lev", "j", "i"))
+    p_da = xr.DataArray(p.transpose(2, 0, 1), dims=("lev", "j", "i"))
+    h_da = xr.DataArray(h.transpose(2, 0, 1), dims=("lev", "j", "i"))
+
+    sa_batch, ct_batch = apply_convective_adjustment(sa_da, ct_da, p_da, h_da, dim="lev")
+    assert sa_batch.dims == ("lev", "j", "i")
+
+    for j in range(2):
+        for i in range(2):
+            sa_ref, ct_ref = _convective_adjustment(sa[j, i], ct[j, i], p[j, i], h[j, i])
+            assert np.allclose(sa_batch[:, j, i].values, sa_ref, equal_nan=True)
+            assert np.allclose(ct_batch[:, j, i].values, ct_ref, equal_nan=True)

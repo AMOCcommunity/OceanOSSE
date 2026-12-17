@@ -130,6 +130,60 @@ def _convective_adjustment(
     return SA_out, CT_out
 
 
+def _convective_adjustment_batch(
+    SA: np.ndarray,
+    CT: np.ndarray,
+    p: np.ndarray,
+    h: np.ndarray,
+    batch_size: int = 250_000,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Batch-vectorized convective adjustment over ``(..., lev)`` arrays.
+
+    Performs a single C-level ``gsw.density.rho`` stability check per batch of
+    wet columns and only invokes ``_convective_adjustment`` on columns with
+    static density inversions.
+    """
+    SA_arr = np.asarray(SA)
+    CT_arr = np.asarray(CT)
+    orig_shape = SA_arr.shape
+    n_lev = orig_shape[-1]
+
+    SA_out = SA_arr.copy()
+    CT_out = CT_arr.copy()
+    if n_lev < 2:
+        return SA_out, CT_out
+
+    n_cols = int(np.prod(orig_shape[:-1])) if len(orig_shape) > 1 else 1
+    if n_cols == 0:
+        return SA_out, CT_out
+
+    SA_2d = SA_arr.reshape(n_cols, n_lev)
+    CT_2d = CT_arr.reshape(n_cols, n_lev)
+    p_2d = np.broadcast_to(np.asarray(p), orig_shape).reshape(n_cols, n_lev)
+    h_2d = np.broadcast_to(np.asarray(h), orig_shape).reshape(n_cols, n_lev)
+    SA_out_2d = SA_out.reshape(n_cols, n_lev)
+    CT_out_2d = CT_out.reshape(n_cols, n_lev)
+
+    finite_2d = np.isfinite(SA_2d) & np.isfinite(CT_2d) & np.isfinite(p_2d) & np.isfinite(h_2d)
+    pair_wet = finite_2d[:, :-1] & finite_2d[:, 1:]
+    wet_cols = np.flatnonzero(np.any(pair_wet, axis=1))
+
+    for start in range(0, wet_cols.size, batch_size):
+        b = wet_cols[start : start + batch_size]
+        rho_upper = gsw.density.rho(SA_2d[b, :-1], CT_2d[b, :-1], p_2d[b, 1:])
+        rho_lower = gsw.density.rho(SA_2d[b, 1:], CT_2d[b, 1:], p_2d[b, 1:])
+        unstable = np.any((rho_upper > rho_lower) & pair_wet[b], axis=1)
+        for col_idx in b[unstable]:
+            sa_c, ct_c = _convective_adjustment(
+                SA_2d[col_idx], CT_2d[col_idx], p_2d[col_idx], h_2d[col_idx]
+            )
+            SA_out_2d[col_idx] = sa_c.astype(SA_out_2d.dtype, copy=False)
+            CT_out_2d[col_idx] = ct_c.astype(CT_out_2d.dtype, copy=False)
+
+    return SA_out, CT_out
+
+
 # -- Public Functions -- #
 def apply_convective_adjustment(
     SA: xr.DataArray,
@@ -162,7 +216,7 @@ def apply_convective_adjustment(
         Adjusted Conservative Temperature
     """
     SA_out, CT_out = xr.apply_ufunc(
-        _convective_adjustment,
+        _convective_adjustment_batch,
         SA,
         CT,
         p,
@@ -170,8 +224,8 @@ def apply_convective_adjustment(
         input_core_dims=[[dim], [dim], [dim], [dim]],
         output_core_dims=[[dim], [dim]],
         dask="parallelized",
-        vectorize=True,
+        vectorize=False,
         output_dtypes=[SA.dtype, CT.dtype],
     )
 
-    return SA_out, CT_out
+    return SA_out.transpose(*SA.dims), CT_out.transpose(*CT.dims)

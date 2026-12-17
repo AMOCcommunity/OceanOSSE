@@ -126,7 +126,7 @@ interp_kwargs = { k=20, radius=1200000.0, covariance_model="matern_12", lambda_=
 # ========================== Outputs ========================== #
 [outputs]
 output_dir = "/dssgfs01/working/atb299/OceanOSSE/examples/eORCA025_ERA5v1/outputs"
-output_name = "eORCA025_ERA5v1_kr"
+output_name = "eORCA025_ERA5v1_kr_batchcvadj"
 date_format = "M"
 chunks = { time_counter = 12 }
 writer_kwargs = { unlimited_dims = "time_counter", mode = "w" }

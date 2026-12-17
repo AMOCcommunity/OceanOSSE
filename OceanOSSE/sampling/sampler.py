@@ -471,12 +471,11 @@ class ObsSampler(abc.ABC):
     @staticmethod
     def _apply_depth_mask(ds_obs: xr.Dataset, depth_max: float) -> xr.Dataset:
         """
-        Mask synthetic profile observations below ``depth_max``.
+        Mask synthetic profile observations below ``depth_max`` to ``NaN``.
 
-        Wet ocean cells deeper than ``depth_max`` are set to ``0.0`` for
-        anomaly variables (``*_anom``) so downstream vertical anomaly tapering
-        can spread into them, and set to climatology (if present) for full
-        variables. Land/bathymetry ``NaN`` masks are preserved.
+        Unobserved cells deeper than ``depth_max`` are set to ``NaN`` for
+        anomaly variables (``*_anom``) and full variables (when ``*_climatology``
+        is present), while preserving domain/mask variables.
         """
         within_depth = ds_obs["depth"] <= depth_max
         ds_out = ds_obs.copy()
@@ -484,12 +483,8 @@ class ObsSampler(abc.ABC):
         for name, da in ds_obs.data_vars.items():
             if "lev" not in da.dims:
                 continue
-            if name.endswith("_anom"):
-                zero = da.dtype.type(0.0) if np.issubdtype(da.dtype, np.floating) else 0.0
-                ds_out[name] = xr.where((~within_depth) & da.notnull(), zero, da).transpose(*da.dims)
-            elif f"{name}_climatology" in ds_obs:
-                clim = ds_obs[f"{name}_climatology"]
-                ds_out[name] = xr.where((~within_depth) & da.notnull(), clim, da).transpose(*da.dims)
+            if name.endswith("_anom") or f"{name}_climatology" in ds_obs:
+                ds_out[name] = da.where(within_depth).transpose(*da.dims)
 
         return ds_out
 

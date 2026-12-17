@@ -45,6 +45,7 @@ def _compute_weights_np(
 def _taper_numpy(
     arr: np.ndarray,
     z: np.ndarray,
+    ocean_mask: np.ndarray | None,
     lengthscale: float,
     method: str,
     tanh_steepness: float,
@@ -58,6 +59,8 @@ def _taper_numpy(
     if descending:
         arr = arr[..., ::-1]
         z = z[::-1]
+        if ocean_mask is not None:
+            ocean_mask = ocean_mask[..., ::-1]
 
     out = arr.copy()
     n_lev = arr.shape[-1]
@@ -76,11 +79,17 @@ def _taper_numpy(
             col_active = col_active & (z_deep >= min_depth)
 
         z_deep_b = z_deep[..., None]
+        if ocean_mask is not None:
+            wet = np.asarray(ocean_mask, dtype=bool)
+            unobserved = wet & (~finite_mask | (arr == 0.0))
+        else:
+            unobserved = arr == 0.0
+
         spread_mask = (
             col_active[..., None]
             & (z > z_deep_b)
             & (z <= z_deep_b + lengthscale)
-            & (arr == 0.0)
+            & unobserved
         )
 
         if np.any(spread_mask):
@@ -109,6 +118,7 @@ def _taper_dataarray(
     tanh_steepness: float,
     min_depth: float | None,
     max_depth: float | None,
+    ocean_mask: xr.DataArray | None = None,
 ) -> xr.DataArray:
     """
     Apply ``_taper_numpy`` across ``da`` while preserving dimension order.
@@ -117,23 +127,45 @@ def _taper_dataarray(
     if da.chunks is not None and len(da.chunks[da.get_axis_num(dim)]) > 1:
         da = da.chunk({dim: -1})
 
-    out = xr.apply_ufunc(
-        _taper_numpy,
-        da,
-        da[depth_coord],
-        input_core_dims=[[dim], [dim]],
-        output_core_dims=[[dim]],
-        kwargs={
-            "lengthscale": lengthscale,
-            "method": method,
-            "tanh_steepness": tanh_steepness,
-            "min_depth": min_depth,
-            "max_depth": max_depth,
-        },
-        dask="parallelized",
-        output_dtypes=[da.dtype],
-        keep_attrs=True,
-    )
+    if ocean_mask is not None:
+        if ocean_mask.chunks is not None and len(ocean_mask.chunks[ocean_mask.get_axis_num(dim)]) > 1:
+            ocean_mask = ocean_mask.chunk({dim: -1})
+        out = xr.apply_ufunc(
+            _taper_numpy,
+            da,
+            da[depth_coord],
+            ocean_mask,
+            input_core_dims=[[dim], [dim], [dim]],
+            output_core_dims=[[dim]],
+            kwargs={
+                "lengthscale": lengthscale,
+                "method": method,
+                "tanh_steepness": tanh_steepness,
+                "min_depth": min_depth,
+                "max_depth": max_depth,
+            },
+            dask="parallelized",
+            output_dtypes=[da.dtype],
+            keep_attrs=True,
+        )
+    else:
+        out = xr.apply_ufunc(
+            lambda a, z_arr, **kw: _taper_numpy(a, z_arr, None, **kw),
+            da,
+            da[depth_coord],
+            input_core_dims=[[dim], [dim]],
+            output_core_dims=[[dim]],
+            kwargs={
+                "lengthscale": lengthscale,
+                "method": method,
+                "tanh_steepness": tanh_steepness,
+                "min_depth": min_depth,
+                "max_depth": max_depth,
+            },
+            dask="parallelized",
+            output_dtypes=[da.dtype],
+            keep_attrs=True,
+        )
 
     out = out.transpose(*da.dims)
     assert out.shape == da.shape
@@ -149,6 +181,7 @@ def apply_vertical_anomaly_taper(
     tanh_steepness: float = 3.0,
     min_depth: float | None = None,
     max_depth: float | None = None,
+    ocean_mask: xr.DataArray | None = None,
 ) -> xr.DataArray | xr.Dataset:
     """
     Spread the deepest observed anomaly downward over ``lengthscale`` and taper to zero.
@@ -215,6 +248,8 @@ def apply_vertical_anomaly_taper(
     if isinstance(data, xr.Dataset):
         if variables is None:
             variables = list(data.data_vars)
+        if ocean_mask is None and "mask" in data:
+            ocean_mask = data["mask"]
         # Apply vertical taper to list of variables:
         return data.map(
             lambda da: (
@@ -227,6 +262,7 @@ def apply_vertical_anomaly_taper(
                     tanh_steepness=tanh_steepness,
                     min_depth=min_depth,
                     max_depth=max_depth,
+                    ocean_mask=ocean_mask,
                 )
                 if (da.name in variables) and (vert_dim in da.dims)
                 else da
@@ -244,6 +280,7 @@ def apply_vertical_anomaly_taper(
             tanh_steepness=tanh_steepness,
             min_depth=min_depth,
             max_depth=max_depth,
+            ocean_mask=ocean_mask,
         )
 
     else:

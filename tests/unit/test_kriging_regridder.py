@@ -171,16 +171,17 @@ def test_random_sampler_depth_max_with_kriging_and_taper():
     )
     ds_obs = sampler.sample(ds_mdl=ds_mdl)
 
-    # Check sampler masking: <= 2000 m has 1.5, > 2000 m wet has 0.0, bathymetry has NaN
+    # Check sampler masking: <= 2000 m has 1.5, > 2000 m (and bathymetry) is NaN
     assert np.allclose(ds_obs["thetao_anom"].isel(lev=2).values, 1.5)
-    assert np.all(ds_obs["thetao_anom"].isel(lev=3).values == 0.0)
-    assert np.all(ds_obs["thetao_anom"].isel(lev=4).values == 0.0)
+    assert np.all(np.isnan(ds_obs["thetao_anom"].isel(lev=3).values))
+    assert np.all(np.isnan(ds_obs["thetao_anom"].isel(lev=4).values))
     assert np.all(np.isnan(ds_obs["thetao_anom"].isel(lev=5).values))
-    assert np.allclose(ds_obs["thetao"].isel(lev=4).values, 10.0)
+    assert np.all(np.isnan(ds_obs["thetao"].isel(lev=4).values))
 
     regridder = KrigingRegridder(
         variables=["thetao"],
         kwargs={
+            "output_obs_weight": True,
             "vertical_taper": {"lengthscale": 500.0, "method": "cosine"},
             "interp_kwargs": {
                 "k": 6,
@@ -195,15 +196,19 @@ def test_random_sampler_depth_max_with_kriging_and_taper():
     )
     ds_out = regridder.regrid(ds_obs=ds_obs, ds_mdl=ds_mdl)
     out = ds_out["thetao_anom_regrid"].isel(time=0).values
+    w_out = ds_out["thetao_obs_weight"].isel(time=0).values
 
-    # 2250 m (within 2000 + 500 m taper): tapered anomaly > 0 on wet cells
+    # 2250 m (within 2000 + 500 m taper): tapered anomaly > 0 and obs_weight > 0.5 on wet cells
     wet_2250 = out[3][mask[3]]
     assert np.all(wet_2250 > 0.1)
+    assert np.all(w_out[3][mask[3]] > 0.5)
 
-    # 4000 m (below 2000 + 500 m): 0.0 on wet cells, NaN on land
+    # 4000 m (below 2000 + 500 m): 0.0 anomaly and 0.0 obs_weight on wet cells, NaN on land
     wet_4000 = out[4][mask[4]]
     assert np.allclose(wet_4000, 0.0)
+    assert np.allclose(w_out[4][mask[4]], 0.0)
     assert np.isnan(out[4, 0, 0])
+    assert np.isnan(w_out[4, 0, 0])
 
     # 5000 m (all bathymetry): NaN everywhere
     assert np.all(np.isnan(out[5]))

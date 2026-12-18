@@ -1,6 +1,15 @@
+import multiprocessing
+import os
+
 import gsw
 import numpy as np
 import xarray as xr
+
+# Direct C ufunc avoids per-call Python wrapper overhead on validated float64 inputs.
+_rho_ufunc = getattr(getattr(gsw, "_gsw_ufuncs", None), "rho", gsw.density.rho)
+
+# Module-level read-only buffer references shared copy-on-write across forked workers.
+_FORK_ARRAYS: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
 
 
 # -- Utility Functions -- #
@@ -54,8 +63,8 @@ def _convective_adjustment(
 
     # 1. FAST PATH: Check if the column is already stable in one go
     if nwet >= 2:
-        rho_upper = gsw.density.rho(SA[:-1], CT[:-1], p[1:])
-        rho_lower = gsw.density.rho(SA[1:], CT[1:], p[1:])
+        rho_upper = _rho_ufunc(SA[:-1], CT[:-1], p[1:])
+        rho_lower = _rho_ufunc(SA[1:], CT[1:], p[1:])
         if np.all(rho_upper <= rho_lower):
             SA_out[:nwet] = SA
             CT_out[:nwet] = CT
@@ -85,16 +94,9 @@ def _convective_adjustment(
             heat_upper = stack_heat[-2]
             salt_upper = stack_salt[-2]
 
-            p_interface = p[top_lower]
-
-            # Fast evaluation using a single call with 2 elements
-            rhos = gsw.density.rho(
-                [salt_upper / h_upper, salt_lower / h_lower],
-                [heat_upper / h_upper, heat_lower / h_lower],
-                p_interface,
-            )
-            rho_upper = rhos[0]
-            rho_lower = rhos[1]
+            p_interface = float(p[top_lower])
+            rho_upper = _rho_ufunc(salt_upper / h_upper, heat_upper / h_upper, p_interface)
+            rho_lower = _rho_ufunc(salt_lower / h_lower, heat_lower / h_lower, p_interface)
 
             if rho_upper <= rho_lower:
                 break
@@ -130,6 +132,23 @@ def _convective_adjustment(
     return SA_out, CT_out
 
 
+def _adjust_column_chunk(
+    col_indices: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Worker function to convectively adjust a chunk of unstable columns."""
+    sa_2d, ct_2d, p_2d, h_2d = _FORK_ARRAYS
+    n_lev = sa_2d.shape[1]
+    sa_chunk = np.empty((col_indices.size, n_lev), dtype=sa_2d.dtype)
+    ct_chunk = np.empty((col_indices.size, n_lev), dtype=ct_2d.dtype)
+    for pos, col_idx in enumerate(col_indices):
+        sa_c, ct_c = _convective_adjustment(
+            sa_2d[col_idx], ct_2d[col_idx], p_2d[col_idx], h_2d[col_idx]
+        )
+        sa_chunk[pos] = sa_c.astype(sa_2d.dtype, copy=False)
+        ct_chunk[pos] = ct_c.astype(ct_2d.dtype, copy=False)
+    return col_indices, sa_chunk, ct_chunk
+
+
 def _convective_adjustment_batch(
     SA: np.ndarray,
     CT: np.ndarray,
@@ -140,10 +159,13 @@ def _convective_adjustment_batch(
     """
     Batch-vectorized convective adjustment over ``(..., lev)`` arrays.
 
-    Performs a single C-level ``gsw.density.rho`` stability check per batch of
-    wet columns and only invokes ``_convective_adjustment`` on columns with
-    static density inversions.
+    Performs a single C-level ``gsw._gsw_ufuncs.rho`` stability check per batch
+    of wet columns and only invokes ``_convective_adjustment`` on columns with
+    static density inversions (parallelized across forked workers on Linux when
+    multiple CPUs are available).
     """
+    global _FORK_ARRAYS
+
     SA_arr = np.asarray(SA)
     CT_arr = np.asarray(CT)
     orig_shape = SA_arr.shape
@@ -169,12 +191,40 @@ def _convective_adjustment_batch(
     pair_wet = finite_2d[:, :-1] & finite_2d[:, 1:]
     wet_cols = np.flatnonzero(np.any(pair_wet, axis=1))
 
+    unstable_parts = []
     for start in range(0, wet_cols.size, batch_size):
         b = wet_cols[start : start + batch_size]
-        rho_upper = gsw.density.rho(SA_2d[b, :-1], CT_2d[b, :-1], p_2d[b, 1:])
-        rho_lower = gsw.density.rho(SA_2d[b, 1:], CT_2d[b, 1:], p_2d[b, 1:])
+        rho_upper = _rho_ufunc(SA_2d[b, :-1], CT_2d[b, :-1], p_2d[b, 1:])
+        rho_lower = _rho_ufunc(SA_2d[b, 1:], CT_2d[b, 1:], p_2d[b, 1:])
         unstable = np.any((rho_upper > rho_lower) & pair_wet[b], axis=1)
-        for col_idx in b[unstable]:
+        if np.any(unstable):
+            unstable_parts.append(b[unstable])
+
+    if not unstable_parts:
+        return SA_out, CT_out
+
+    unstable_cols = np.concatenate(unstable_parts)
+    n_workers = min(int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count() or 1)), 32)
+    use_fork = (
+        n_workers > 1
+        and unstable_cols.size >= 10_000
+        and "fork" in multiprocessing.get_all_start_methods()
+        and multiprocessing.current_process().name == "MainProcess"
+    )
+
+    if use_fork:
+        chunks = [c for c in np.array_split(unstable_cols, n_workers) if c.size > 0]
+        _FORK_ARRAYS = (SA_2d, CT_2d, p_2d, h_2d)
+        try:
+            ctx = multiprocessing.get_context("fork")
+            with ctx.Pool(processes=len(chunks)) as pool:
+                for col_indices, sa_chunk, ct_chunk in pool.map(_adjust_column_chunk, chunks):
+                    SA_out_2d[col_indices] = sa_chunk
+                    CT_out_2d[col_indices] = ct_chunk
+        finally:
+            _FORK_ARRAYS = None
+    else:
+        for col_idx in unstable_cols:
             sa_c, ct_c = _convective_adjustment(
                 SA_2d[col_idx], CT_2d[col_idx], p_2d[col_idx], h_2d[col_idx]
             )

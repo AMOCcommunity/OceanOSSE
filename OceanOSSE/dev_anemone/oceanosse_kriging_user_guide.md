@@ -68,6 +68,30 @@ For `name = "Random"`:
    - When the input frequency is finer than monthly (`73 > 12`), for each month `t`, `RandomSampler` finds the ~6 five-day input steps in that month and **uniformly samples one 5-day step per profile** alongside a random `(i, j)` location.
    - All `n_samples` (e.g. `3500`) profiles drawn in month `t` are extracted from their respective 5-day snapshots and tagged with the same `analysis_time` (`YYYY-MM-01`).
    - *Physical effect:* Intra-monthly variability across the ~6 five-day snapshots acts as realistic **temporal representation error** in the synthetic profiles.
+3. **Specifying Sample Count (`n_samples` vs. `n_samplers`) & `sampling_mask` Scaling:**
+   Under `[sampling.sampler_kwargs]`, you can specify the monthly sample count in either of two mutually exclusive ways:
+   - **Platform / float count (recommended):**
+     ```toml
+     n_samplers = 3500              # e.g. global Argo floats
+     sample_frequency = 10          # days between profiles (default 10 -> 3.0 profiles/month)
+     # n_samples_per_month = 3.0    # optional alternative to sample_frequency
+     use_sampling_mask = true
+     scale_by_sampling_mask = true  # default: scales global count by EN4 basin fraction
+     ```
+     With `scale_by_sampling_mask = true` (default) and `use_sampling_mask = true`, `RandomSampler` automatically scales the global monthly profile count (`3500 × 3 = 10,500`) by `basin_fraction` (the exact fraction of historical EN4.2.2 profiles falling inside `sampling_mask`, e.g., `20.8%` $\to$ `~2,187` profiles/month for `atlmsk`). Set `scale_by_sampling_mask = false` if you want the full `n_samples` / `n_samplers` count drawn inside `sampling_mask`.
+   - **Direct monthly profile count:**
+     `n_samples = 3500` (also scaled by `basin_fraction` when `use_sampling_mask = true` and `scale_by_sampling_mask = true`).
+
+   Based on the actual EN4.2.2 Argo profile distribution (`2,623,421` profiles over `2004–2026`, assuming 10-day cycles $\approx 3$ profiles/float/month), the table below gives the resulting monthly profiles per basin for global array sizes of **1,500**, **3,500**, and **5,500** Argo floats:
+
+   | Basin (`eORCA025`) | EN4 Share | 1,500 Global Floats | 3,500 Global Floats | 5,500 Global Floats |
+   | :--- | :---: | :---: | :---: | :---: |
+   | **Global (`use_sampling_mask = false`)** | 100.0% | 4,500 | 10,500 | 16,500 |
+   | **`atlmsk` (Atlantic)** | 20.8% | ~940 | ~2,190 | ~3,440 |
+   | **`indmsk` (Indian)** | 11.4% | ~510 | ~1,190 | ~1,880 |
+   | **`pacmsk` (Pacific)** | 39.8% | ~1,790 | ~4,180 | ~6,570 |
+   | **`socmsk` (Southern)** | 24.3% | ~1,100 | ~2,560 | ~4,020 |
+   | **Other (Arctic / Marginal Seas)** | 3.6% | ~160 | ~380 | ~600 |
 
 ### 2.2 Error Kernels (`[[sampling.error_kernels]]`)
 Registered `ErrorKernel`s (e.g., `InstrumentPrecision`, `InstrumentCalibration`) are applied sequentially to the sampled profiles.

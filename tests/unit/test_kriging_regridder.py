@@ -612,3 +612,57 @@ def test_kriging_damped_persistence_and_restart(tmp_path):
     ds_mar = r_cont.regrid(ds_obs=ds_obs_mar, ds_mdl=ds_mdl)
     out_mar = ds_mar["thetao_anom_regrid"].values
     assert np.allclose(out_mar[0, 1, mask[1]], 0.8 * out[1, 1, mask[1]])
+
+
+def test_random_sampler_n_samplers_and_mask_scaling():
+    import pytest
+    from OceanOSSE.sampling.sampler import RandomSampler
+
+    with pytest.raises(ValueError, match="not both"):
+        RandomSampler(n_samples=100, n_samplers=50)
+
+    s_freq = RandomSampler(n_samplers=100, sample_frequency=10.0, source="idealised", seed=0)
+    assert s_freq._n_samples == 300
+
+    s_pm = RandomSampler(n_samplers=100, n_samples_per_month=2.5, source="idealised", seed=0)
+    assert s_pm._n_samples == 250
+
+    ny, nx = 4, 4
+    lon2d, lat2d = np.meshgrid(np.linspace(-20, -17, nx), np.linspace(30, 33, ny))
+    mask = np.ones((1, ny, nx), dtype=bool)
+    atlmsk = np.zeros((ny, nx), dtype=np.int8)
+    atlmsk[:, :2] = 1  # half of the wet surface
+
+    ds_mdl = xr.Dataset(
+        data_vars={
+            "thetao": (("time", "lev", "j", "i"), np.ones((1, 1, ny, nx))),
+            "mask": (("lev", "j", "i"), mask),
+            "atlmsk": (("j", "i"), atlmsk),
+        },
+        coords={
+            "time": np.array(["2015-01-15"], dtype="datetime64[ns]"),
+            "lev": np.array([0]),
+            "depth": ("lev", np.array([10.0])),
+            "lat": (("j", "i"), lat2d),
+            "lon": (("j", "i"), lon2d),
+        },
+    )
+
+    # Default scale_by_sampling_mask=True scales 20 floats * 3/mo = 60 by 0.5 -> 30 profiles
+    s_scaled = RandomSampler(
+        n_samplers=20, sample_frequency=10.0, source="idealised", sampling_mask="atlmsk", seed=1
+    )
+    ds_obs_scaled = s_scaled.sample(ds_mdl=ds_mdl)
+    assert ds_obs_scaled.sizes["profile_id"] == 30
+
+    # With scale_by_sampling_mask=False, full 60 profiles are drawn
+    s_unscaled = RandomSampler(
+        n_samplers=20,
+        sample_frequency=10.0,
+        source="idealised",
+        sampling_mask="atlmsk",
+        scale_by_sampling_mask=False,
+        seed=1,
+    )
+    ds_obs_unscaled = s_unscaled.sample(ds_mdl=ds_mdl)
+    assert ds_obs_unscaled.sizes["profile_id"] == 60

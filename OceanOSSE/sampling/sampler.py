@@ -936,12 +936,16 @@ class RandomSampler(ObsSampler):
     """
     def __init__(self,
                  error_kernels: list[ErrorKernel] | None = None,
-                 n_samples: int = 100,
+                 n_samples: int | None = None,
+                 n_samplers: int | None = None,
+                 sample_frequency: float = 10.0,
+                 n_samples_per_month: float | None = None,
                  source: str = "argo",
                  start_date: str | None = None,
                  end_date: str | None = None,
                  bbox: list[float] | None = None,
                  sampling_mask: str | None = None,
+                 scale_by_sampling_mask: bool = True,
                  depth_max: float | None = None,
                  seed: int | None = None,
                  ):
@@ -958,10 +962,37 @@ class RandomSampler(ObsSampler):
         # -- Initialise ObsSampler -- #
         super().__init__(error_kernels=error_kernels)
 
-        # -- Validate Inputs -- #
-        if not isinstance(n_samples, int):
-            raise TypeError("``n_samples`` must be an int.")
-        self._n_samples = n_samples
+        # -- Validate Sample Count Inputs -- #
+        if n_samples is not None and n_samplers is not None:
+            raise ValueError("Specify either `n_samples` or `n_samplers`, not both.")
+        if not isinstance(scale_by_sampling_mask, bool):
+            raise TypeError("``scale_by_sampling_mask`` must be a bool.")
+        self._scale_by_sampling_mask = scale_by_sampling_mask
+
+        if n_samplers is not None:
+            if isinstance(n_samplers, bool) or not isinstance(n_samplers, int) or n_samplers <= 0:
+                raise ValueError("``n_samplers`` must be a positive int.")
+            if n_samples_per_month is not None:
+                if isinstance(n_samples_per_month, bool) or not isinstance(n_samples_per_month, (int, float)) or n_samples_per_month <= 0:
+                    raise ValueError("``n_samples_per_month`` must be a positive number.")
+                per_month = float(n_samples_per_month)
+            else:
+                if isinstance(sample_frequency, bool) or not isinstance(sample_frequency, (int, float)) or sample_frequency <= 0:
+                    raise ValueError("``sample_frequency`` must be a positive number (days).")
+                per_month = 30.0 / float(sample_frequency)
+            self._n_samples = int(round(n_samplers * per_month))
+            self._n_samplers = n_samplers
+            self._sample_frequency = float(sample_frequency)
+            self._n_samples_per_month = per_month
+        else:
+            if n_samples is None:
+                n_samples = 100
+            if isinstance(n_samples, bool) or not isinstance(n_samples, int) or n_samples <= 0:
+                raise ValueError("``n_samples`` must be a positive int.")
+            self._n_samples = n_samples
+            self._n_samplers = None
+            self._sample_frequency = None
+            self._n_samples_per_month = None
 
         if not isinstance(source, str):
             raise TypeError("``source`` must be a str.")
@@ -1025,9 +1056,12 @@ class RandomSampler(ObsSampler):
             )
 
         n_samples = sampler_kwargs.get("n_samples", None)
-        if n_samples is None:
+        n_samplers = sampler_kwargs.get("n_samplers", None)
+        sample_frequency = sampler_kwargs.get("sample_frequency", 10.0)
+        n_samples_per_month = sampler_kwargs.get("n_samples_per_month", None)
+        if n_samples is None and n_samplers is None:
             raise ValueError(
-                "Missing `n_samples` entry in [sampling.sampler_kwargs] in config .toml file."
+                "Missing `n_samples` or `n_samplers` entry in [sampling.sampler_kwargs] in config .toml file."
             )
         source = sampler_kwargs.get("source", None)
         if source is None:
@@ -1053,6 +1087,7 @@ class RandomSampler(ObsSampler):
         else:
             sampling_mask = None
 
+        scale_by_sampling_mask = sampler_kwargs.get("scale_by_sampling_mask", True)
         bbox = sampler_kwargs.get("bbox", None)
         depth_max = sampler_kwargs.get("depth_max", None)
         if depth_max is None:
@@ -1063,11 +1098,15 @@ class RandomSampler(ObsSampler):
 
         return cls(error_kernels=error_kernels or None,
                    n_samples=n_samples,
+                   n_samplers=n_samplers,
+                   sample_frequency=sample_frequency,
+                   n_samples_per_month=n_samples_per_month,
                    source=source,
                    start_date=start_date,
                    end_date=end_date,
                    bbox=bbox,
                    sampling_mask=sampling_mask,
+                   scale_by_sampling_mask=scale_by_sampling_mask,
                    depth_max=depth_max,
                    seed=seed,
                    )
@@ -1100,8 +1139,22 @@ class RandomSampler(ObsSampler):
                 f"--> Number of input time-steps ({ds_mdl['time'].size}) exceeds monthly analysis time-steps ({t_monthly.size}). Input time-steps within each monthly analysis period will be sampled uniformly."
                 )
 
+        # -- Determine effective monthly sample count -- #
+        n_samples_eff = self._n_samples
+        if self._scale_by_sampling_mask and self._sampling_mask is not None:
+            if ds_prob is not None and "basin_fraction" in ds_prob:
+                frac = float(ds_prob["basin_fraction"].item())
+            else:
+                wet0 = np.asarray(ds_mdl["mask"].isel(lev=0).values, dtype=bool)
+                sm = np.asarray(ds_mdl[self._sampling_mask].values, dtype=bool)
+                frac = float(np.count_nonzero(wet0 & sm)) / float(max(1, np.count_nonzero(wet0)))
+            n_samples_eff = max(1, int(round(self._n_samples * frac)))
+            logger.info(
+                f"--> Scaling monthly sample count ({self._n_samples}) by sampling_mask '{self._sampling_mask}' fraction ({frac:.4f}) -> {n_samples_eff} profiles/month."
+            )
+
         # -- Create empty (i,j,t) indices for sampled profiles -- #
-        n_profiles = self._n_samples * t_monthly.size
+        n_profiles = n_samples_eff * t_monthly.size
         prof_id = xr.DataArray(np.arange(n_profiles), dims="profile_id")
         i_index = xr.DataArray(np.zeros((n_profiles), dtype=int), dims="profile_id", coords={"profile_id": prof_id})
         j_index = xr.zeros_like(i_index)
@@ -1111,8 +1164,8 @@ class RandomSampler(ObsSampler):
         # -- Collect random samples from the ocean model grid -- #
         for t in range(t_monthly.size):
             # Define sample profile indices for target analysis month:
-            nst = t * self._n_samples
-            nen = (t + 1) * self._n_samples
+            nst = t * n_samples_eff
+            nen = (t + 1) * n_samples_eff
 
             if ds_prob is not None:
                 # Select probability distribution for analysis month:
@@ -1130,14 +1183,14 @@ class RandomSampler(ObsSampler):
                 t_inds = np.arange(ds_mdl["time"].size)
                 t_mask = ds_mdl["time"].astype("datetime64[M]") == t_monthly.isel(time=t)
                 # Use uniform random sampling with replacement within the target month:
-                time_index.data[nst:nen] = self._rng.choice(a=t_inds[t_mask], size=self._n_samples)
+                time_index.data[nst:nen] = self._rng.choice(a=t_inds[t_mask], size=n_samples_eff)
 
             # Assign all profiles analysis index of target month:
             analysis_index.data[nst:nen] = t
 
             # Collect (i,j) indices for randomly sampled profiles:
             i_index.data[nst:nen], j_index.data[nst:nen] = self._collect_random_sample(ds_mdl=ds_mdl,
-                                                                                       n_samples=self._n_samples,
+                                                                                       n_samples=n_samples_eff,
                                                                                        rng=self._rng,
                                                                                        probability=prob
                                                                                        )

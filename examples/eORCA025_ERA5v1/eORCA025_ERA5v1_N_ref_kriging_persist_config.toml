@@ -92,7 +92,9 @@ name = "Random"
 write_samples = false
 
 [sampling.sampler_kwargs]
-n_samples = 3500
+n_samplers = 3500
+sample_frequency = 10
+scale_by_sampling_mask = true
 depth_max = 2000.0
 seed = 10 # 20, 30, 40, 50 ...
 source = "argo"

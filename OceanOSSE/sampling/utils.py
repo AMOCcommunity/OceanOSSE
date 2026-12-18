@@ -103,12 +103,14 @@ def _collect_obs_probability(
     # -- Collect Ocean Model Variables -- #
     longitude = ds_mdl["lon"].values
     latitude = ds_mdl["lat"].values
+    wet_global = np.asarray(ds_mdl["mask"].isel(lev=0).values, dtype=bool)
     if sampling_mask is not None:
         # Combine land-sea mask with specified sampling mask:
-        mask = (ds_mdl["mask"].isel(lev=0) & ds_mdl[sampling_mask]).values
+        in_sampling_mask = np.asarray(ds_mdl[sampling_mask].values, dtype=bool)
+        mask = wet_global & in_sampling_mask
     else:
         # Use only land-sea mask:
-        mask = ds_mdl["mask"].isel(lev=0).values
+        mask = wet_global
 
     # --- Optionally Apply Region to Land-Sea Mask --- #
     # Defining shape of geographical coordinates:
@@ -119,13 +121,14 @@ def _collect_obs_probability(
     ny, nx = longitude.shape
 
     # --- Collect Ocean Grid Points --- #
-    # Collect indices of wet grid points within regional subdomain:
-    index_flat_idx = np.flatnonzero(mask.ravel())
+    # Map profiles onto global wet surface points first so we can compute the exact
+    # fraction of global Argo profiles falling inside sampling_mask.
+    index_flat_idx = np.flatnonzero(wet_global.ravel())
     grid_points = np.column_stack(
         [latitude.ravel()[index_flat_idx], longitude.ravel()[index_flat_idx]]
     )
 
-    # GeoBallTree: haversine-distance BallTree over wet ocean points only:
+    # GeoBallTree: haversine-distance BallTree over global wet ocean points:
     geoballtree = BallTree(np.deg2rad(grid_points), metric="haversine")
 
     # --- Open Argo Profiling DataFrame --- #
@@ -151,17 +154,21 @@ def _collect_obs_probability(
             f"No Argo profiles found within time period {start_date or df['JULD'].min()} to {end_date or df['JULD'].max()}."
         )
 
-    # -- Identify ocean model grid  (j, i) indices for each Argo profile -- #
-    # Define Argo profile coordinates:
+    # -- Identify ocean model grid (j, i) indices for each Argo profile -- #
     obs_points = np.column_stack([df["LATITUDE"], df["LONGITUDE"]])
-    # Find nearest wet grid cell for each Argo profile:
     ind = geoballtree.query(np.deg2rad(obs_points), k=1, return_distance=False)
 
-    # Transform (regional subdomain) wet grid point indices to ocean model grid indices:
     flat_idx_full = index_flat_idx[ind[:, 0]]
     iy, ix = np.unravel_index(flat_idx_full, latitude.shape)
     df["iy"] = iy
     df["ix"] = ix
+
+    if sampling_mask is not None:
+        inside = mask[iy, ix]
+        basin_fraction = float(np.count_nonzero(inside)) / float(len(df))
+        df = df[inside]
+    else:
+        basin_fraction = 1.0
 
     # -- Count Argo profiles for each month -- #
     counts = np.zeros((12, ny, nx), dtype=np.int32)
@@ -197,6 +204,13 @@ def _collect_obs_probability(
         "long_name": "Monthly Argo Profile Occurrence Probability",
         "units": "1",
     }
+    ds_out["basin_fraction"] = xr.DataArray(
+        basin_fraction,
+        attrs={
+            "long_name": "Fraction of global Argo profiles falling within sampling_mask",
+            "units": "1",
+        },
+    )
 
     return ds_out
 

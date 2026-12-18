@@ -735,21 +735,44 @@ class KrigingRegridder(Regridder):
         )
         p_da = xr.DataArray(p_vals, dims=("lev", "j", "i"))
 
-        sa_dims = ds_out[f"{sal_var}_regrid"].dims
-        ct_dims = ds_out[f"{temp_var}_regrid"].dims
-        sa_adj, ct_adj = apply_convective_adjustment(
-            SA=ds_out[f"{sal_var}_regrid"],
-            CT=ds_out[f"{temp_var}_regrid"],
-            p=p_da,
-            h=ds_mdl["thkcello"],
-            dim="lev",
-        )
-        ds_out[f"{sal_var}_regrid"] = sa_adj.transpose(*sa_dims).astype(
-            ds_out[f"{sal_var}_regrid"].dtype
-        )
-        ds_out[f"{temp_var}_regrid"] = ct_adj.transpose(*ct_dims).astype(
-            ds_out[f"{temp_var}_regrid"].dtype
-        )
+        sa_da = ds_out[f"{sal_var}_regrid"]
+        ct_da = ds_out[f"{temp_var}_regrid"]
+        sa_dims = sa_da.dims
+        ct_dims = ct_da.dims
+        sa_dtype = sa_da.dtype
+        ct_dtype = ct_da.dtype
+
+        # Process one time-step at a time so broadcast p/h buffers stay ~4 GB instead of 24x.
+        n_times = sa_da.sizes["time"] if "time" in sa_da.dims else 1
+        if "time" in sa_da.dims and n_times > 1:
+            sa_out = np.empty_like(sa_da.values)
+            ct_out = np.empty_like(ct_da.values)
+            for t_idx in range(n_times):
+                sa_t, ct_t = apply_convective_adjustment(
+                    SA=sa_da.isel(time=t_idx),
+                    CT=ct_da.isel(time=t_idx),
+                    p=p_da,
+                    h=ds_mdl["thkcello"],
+                    dim="lev",
+                )
+                sa_out[t_idx] = sa_t.transpose(*(d for d in sa_dims if d != "time")).values
+                ct_out[t_idx] = ct_t.transpose(*(d for d in ct_dims if d != "time")).values
+            ds_out[f"{sal_var}_regrid"] = xr.DataArray(
+                sa_out.astype(sa_dtype, copy=False), dims=sa_dims, coords=sa_da.coords, name=sa_da.name
+            )
+            ds_out[f"{temp_var}_regrid"] = xr.DataArray(
+                ct_out.astype(ct_dtype, copy=False), dims=ct_dims, coords=ct_da.coords, name=ct_da.name
+            )
+        else:
+            sa_adj, ct_adj = apply_convective_adjustment(
+                SA=sa_da,
+                CT=ct_da,
+                p=p_da,
+                h=ds_mdl["thkcello"],
+                dim="lev",
+            )
+            ds_out[f"{sal_var}_regrid"] = sa_adj.transpose(*sa_dims).astype(sa_dtype)
+            ds_out[f"{temp_var}_regrid"] = ct_adj.transpose(*ct_dims).astype(ct_dtype)
 
         if aligned_clims.get(sal_var) is not None:
             ds_out[f"{sal_var}_anom_regrid"] = (

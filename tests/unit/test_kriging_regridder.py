@@ -525,3 +525,90 @@ def test_convective_adjustment_batch_matches_columnwise():
             sa_ref, ct_ref = _convective_adjustment(sa[j, i], ct[j, i], p[j, i], h[j, i])
             assert np.allclose(sa_batch[:, j, i].values, sa_ref, equal_nan=True)
             assert np.allclose(ct_batch[:, j, i].values, ct_ref, equal_nan=True)
+
+
+def test_kriging_damped_persistence_and_restart(tmp_path):
+    ny, nx, n_lev = 2, 2, 2
+    lon2d, lat2d = np.meshgrid(np.array([-20.0, -19.0]), np.array([30.0, 31.0]))
+    mask = np.ones((n_lev, ny, nx), dtype=bool)
+    mask[:, 0, 0] = False
+
+    ds_mdl = xr.Dataset(
+        data_vars={
+            "thetao": (("time", "lev", "j", "i"), np.zeros((2, n_lev, ny, nx), dtype=np.float64)),
+            "mask": (("lev", "j", "i"), mask),
+        },
+        coords={
+            "time": np.array(["2015-01-01", "2015-02-01"], dtype="datetime64[ns]"),
+            "lev": np.array([0, 1]),
+            "depth": ("lev", np.array([50.0, 2500.0])),
+            "lat": (("j", "i"), lat2d),
+            "lon": (("j", "i"), lon2d),
+        },
+    )
+
+    # Month 0: observation at both depths (+2.0). Month 1: observation ONLY at 50 m (+2.0), 2500 m is NaN!
+    ds_obs = xr.Dataset(
+        data_vars={
+            "thetao_anom": (
+                ("profile_id", "lev"),
+                np.array([[2.0, 2.0], [2.0, np.nan]], dtype=np.float64),
+            )
+        },
+        coords={
+            "profile_id": np.array([0, 1]),
+            "lev": np.array([0, 1]),
+            "depth": ("lev", np.array([50.0, 2500.0])),
+            "lon": ("profile_id", np.array([-19.0, -19.0])),
+            "lat": ("profile_id", np.array([31.0, 31.0])),
+            "j": ("profile_id", np.array([1, 1])),
+            "i": ("profile_id", np.array([1, 1])),
+            "analysis_time": (
+                "profile_id",
+                np.array(["2015-01-01", "2015-02-01"], dtype="datetime64[ns]"),
+            ),
+        },
+    )
+
+    interp_kwargs = {
+        "k": 2,
+        "radius": 500e3,
+        "covariance_model": "matern_12",
+        "lambda_": 300e3,
+        "sigma": 1.0,
+        "nugget": 0.1,
+        "num_threads": 1,
+    }
+    r_pers = KrigingRegridder(
+        variables=["thetao"],
+        kwargs={
+            "persistence": {"alpha": 0.8},
+            "interp_kwargs": interp_kwargs,
+        },
+    )
+    ds_out = r_pers.regrid(ds_obs=ds_obs, ds_mdl=ds_mdl)
+    out = ds_out["thetao_anom_regrid"].values
+
+    # Month 1 at 2500 m (no obs!) retains 0.8 * Month 0 on wet cells, NaN on land
+    assert np.allclose(out[1, 1, mask[1]], 0.8 * out[0, 1, mask[1]])
+    assert np.isnan(out[1, 1, 0, 0])
+
+    # Save ds_out as restart file and run a 1-month continuation (March 2015, no deep obs)
+    restart_nc = str(tmp_path / "prev_analysis.nc")
+    ds_out.rename({"time": "time_counter"}).to_netcdf(restart_nc)
+
+    ds_obs_mar = ds_obs.isel(profile_id=[1]).assign_coords(
+        profile_id=np.array([0]),
+        analysis_time=("profile_id", np.array(["2015-03-01"], dtype="datetime64[ns]")),
+    )
+    r_cont = KrigingRegridder(
+        variables=["thetao"],
+        kwargs={
+            "persistence": {"alpha": 0.8},
+            "persistence_restart_file": restart_nc,
+            "interp_kwargs": interp_kwargs,
+        },
+    )
+    ds_mar = r_cont.regrid(ds_obs=ds_obs_mar, ds_mdl=ds_mdl)
+    out_mar = ds_mar["thetao_anom_regrid"].values
+    assert np.allclose(out_mar[0, 1, mask[1]], 0.8 * out[1, 1, mask[1]])

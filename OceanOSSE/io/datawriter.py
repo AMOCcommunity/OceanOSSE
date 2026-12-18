@@ -323,7 +323,7 @@ class DataWriter(abc.ABC):
                 continue
 
             # Default encoding -> zlib compression, shuffle, and deflate level:
-            enc = {"zlib": True, "complevel": 4, "shuffle": True}
+            enc = {"zlib": True, "complevel": 1, "shuffle": True}
             if np.issubdtype(var.dtype, np.floating):
                 enc["dtype"] = "float32"
             encoding[name] = enc

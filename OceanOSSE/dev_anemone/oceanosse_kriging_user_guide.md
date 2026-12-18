@@ -94,14 +94,21 @@ Once per `regrid()` call, `compute_basin_labels()` builds a 3D integer label arr
 
 Profiles are mapped to `(j, i)` directly from `ds_obs["j"]`/`ds_obs["i"]` (or via a `BallTree` fallback if absent).
 
-### 3.3 Per-Basin Simple Kriging (`interp_kwargs`, `pass2_interp_kwargs`, `output_obs_weight`)
+### 3.3 Per-Basin Simple Kriging (`interp_kwargs`, `pass2_interp_kwargs`, `persistence`, `output_obs_weight`)
 `KrigingRegridder` loops over each `var`, each unique `analysis_time` (`n`), and **all** vertical levels (`k = 0..n_lev-1`):
-1. Initializes `out_k` to `0.0` on wet cells (`ds_mdl["mask"][k]`) and `NaN` on land.
-2. Filters valid observations (`nan_mask = ~np.isnan(data)`). Levels with no valid observations keep `0.0` on wet cells (`NaN` on land).
-3. For each active `basin_id > 0` containing valid observations:
-   - Packs `basin_coords` and `data[obs_in_basin]` into `pyinterp.RTree3D(spheroid=geographic.Spheroid())`.
+1. **Optional Damped-Persistence Background (`persistence`, `persistence_restart_file`):**
+   - When `persistence` is omitted, the background anomaly is `0.0` (pure climatology).
+   - When `persistence` is configured (either `{ alpha = 0.85 }` or depth-dependent `{ tau_surface_days = 45.0, tau_deep_days = 180.0, transition_depth = 1000.0 }`):
+     - At `n = 0`, it starts from pure climatology (`0.0`) unless `persistence_restart_file` points to a previous `*_analysis.nc` file (from which the final `{var}_anom_regrid` slice is loaded and damped by $\alpha(z)$).
+     - At `n > 0`, it computes $A_{\text{bg}}(n, k) = \alpha(z_k)\,\hat{A}(n - 1, k)$ using $\Delta t = \text{times}[n] - \text{times}[n - 1]$, subtracts $A_{\text{bg}}$ from valid observations (`innov = obs - bg_k`), kriges the innovation, and adds $A_{\text{bg}}$ back.
+     - Unobserved cells (e.g., `depth > depth_max + lengthscale` where `ds_obs` is `NaN`) and wet cells outside `radius` smoothly retain $A_{\text{bg}}(n, k)$, damping toward climatology over time.
+     - *Spin-up note:* If `persistence_restart_file` is not used, include ~2–3 months of spin-up (upper ocean) or ~6–12 months (deep ocean) in `[inputs]` before the evaluation window.
+2. Initializes `out_k` to `bg_k` (or `0.0`) on wet cells (`ds_mdl["mask"][k]`) and `NaN` on land.
+3. Filters valid observations (`nan_mask = ~np.isnan(data)`). Levels with no valid observations keep `bg_k` (or `0.0`) on wet cells (`NaN` on land).
+4. For each active `basin_id > 0` containing valid observations:
+   - Packs `basin_coords` and `obs_vals` (anomalies or innovations) into `pyinterp.RTree3D(spheroid=geographic.Spheroid())`.
    - Calls `pyinterp.kriging(mesh, target_coords, **interp_kwargs)` **only** on wet grid cells belonging to `basin_id`.
-   - **Optional Pass 2 (`pass2_interp_kwargs`):** Evaluates Pass 1 at `basin_coords`, kriges the residuals `data - pass1_at_obs` with `pass2_interp_kwargs`, and adds them to Pass 1 (preserving Pass 1 where Pass 2 returns `NaN` outside its tighter `radius`).
+   - **Optional Pass 2 (`pass2_interp_kwargs`):** Evaluates Pass 1 at `basin_coords`, kriges the residuals `obs_vals - pass1_at_obs` with `pass2_interp_kwargs`, and adds them to Pass 1 (preserving Pass 1 where Pass 2 returns `NaN` outside its tighter `radius`).
    - **Optional Obs-Weight Diagnostic (`output_obs_weight = true`):** Packs `1.0`s at `basin_coords` and kriges with identical `interp_kwargs` to produce `{var}_obs_weight` (`0.0` in unobserved wet cells/depths, `~1.0` where constrained by observations, `NaN` on land).
 
 ### 3.4 Full-Field Reconstruction (`_align_climatology()`)
@@ -113,7 +120,7 @@ ds_out[f"{var}_regrid"] = ds_out[f"{var}_anom_regrid"] + aligned_clim
 ### 3.5 Post-Kriging Convective Adjustment (`convective_adjustment`)
 When `convective_adjustment = true` (or `{ enabled = true, temp_var = ..., sal_var = ... }`):
 - Computes pressure `p` from `depth` and `lat` via `gsw.p_from_z`.
-- Runs `apply_convective_adjustment(SA, CT, p, h=ds_mdl["thkcello"], dim="lev")` to mix any static density inversions introduced by univariate $T$ and $S$ kriging.
+- Runs batch-vectorized `apply_convective_adjustment(SA, CT, p, h=ds_mdl["thkcello"], dim="lev")` (checking stability across wet columns in C-level `gsw.density.rho` and mixing only columns with static density inversions).
 - Updates `{var}_regrid` (preserving `("time", "lev", "j", "i")` dimension order) and recomputes `{var}_anom_regrid = {var}_regrid - aligned_clim` for consistency.
 
 ---
@@ -129,4 +136,4 @@ When `convective_adjustment = true` (or `{ enabled = true, temp_var = ..., sal_v
 ## Example Configurations & Slurm Notes
 - **Single-pass default (recommended for Core Argo):** [eORCA025_ERA5v1_N_ref_kriging_config.toml](OceanOSSE/examples/eORCA025_ERA5v1/eORCA025_ERA5v1_N_ref_kriging_config.toml) (`matern_12`, `lambda_ = 400 km`, `radius = 1200 km`, `nugget = 0.40`, `k = 20`, `vertical_taper = 750 m`).
 - **Two-pass reference:** [eORCA025_ERA5v1_N_ref_kriging_2pass_config.toml](OceanOSSE/examples/eORCA025_ERA5v1/eORCA025_ERA5v1_N_ref_kriging_2pass_config.toml).
-- **Slurm memory note:** On clusters where `DefMemPerCPU` caps default node memory below physical RAM, use `#SBATCH --nodes=1` and `#SBATCH --mem=0` (without `--ntasks-per-*`) so multi-threaded `pyinterp` (`num_threads = 0`) has access to the full node RAM.
+- **Slurm CPU & memory note:** On clusters where `DefMemPerCPU` caps default node memory below physical RAM, use `#SBATCH --nodes=1`, `#SBATCH --cpus-per-task=64`, and `#SBATCH --mem=0` (without `--ntasks-per-*`) so multi-threaded `pyinterp` (`num_threads = 0`) has access to all 64 CPUs and the full node RAM.

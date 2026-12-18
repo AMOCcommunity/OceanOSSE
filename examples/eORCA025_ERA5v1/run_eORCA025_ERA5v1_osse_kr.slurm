@@ -29,7 +29,8 @@ env=dev
 
 # -- OceanOSSE Inputs -- #
 root_path=/dssgfs01/working/atb299/OceanOSSE/examples/eORCA025_ERA5v1
-config_path=$root_path/eORCA025_ERA5v1_N_ref_kriging_config.toml
+#config_path=$root_path/eORCA025_ERA5v1_N_ref_kriging_config.toml
+config_path=$root_path/eORCA025_ERA5v1_N_ref_kriging_persist_config.toml
 log_path=$root_path/logs/eorca025_era5v1_n3500_r1.log
 
 # -- Run OceanOSSE Example -- #

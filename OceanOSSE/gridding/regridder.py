@@ -568,6 +568,16 @@ class KrigingRegridder(Regridder):
             raise TypeError("``pass2_interp_kwargs`` must be a dictionary or None.")
         self._pass2_interp_kwargs = pass2_interp_kwargs
 
+        persistence = self._kwargs.get("persistence", None)
+        if persistence is not None and not isinstance(persistence, dict):
+            raise TypeError("``persistence`` must be a dictionary or None.")
+        self._persistence = persistence
+
+        persistence_restart_file = self._kwargs.get("persistence_restart_file", None)
+        if persistence_restart_file is not None and not isinstance(persistence_restart_file, str):
+            raise TypeError("``persistence_restart_file`` must be a string path or None.")
+        self._persistence_restart_file = persistence_restart_file
+
 
     @classmethod
     def from_config(cls, config: dict) -> Self:
@@ -605,6 +615,52 @@ class KrigingRegridder(Regridder):
             )
 
         return cls(variables=variables, kwargs=regridder_kwargs)
+
+    def _compute_persistence_alpha(
+        self,
+        depths: np.ndarray,
+        dt_days: float,
+    ) -> np.ndarray:
+        """Compute per-level damped-persistence factor ``alpha(z)`` in ``[0, 1]``."""
+        cfg = self._persistence
+        if "alpha" in cfg:
+            alpha = float(cfg["alpha"])
+            if not 0.0 <= alpha <= 1.0:
+                raise ValueError("``persistence['alpha']`` must be in [0, 1].")
+            return np.full(depths.shape, alpha, dtype=np.float64)
+
+        tau_surface = float(cfg.get("tau_surface_days", 45.0))
+        tau_deep = float(cfg.get("tau_deep_days", 180.0))
+        z_trans = float(cfg.get("transition_depth", 1000.0))
+        z_width = float(cfg.get("transition_width_m", 250.0))
+        if tau_surface <= 0.0 or tau_deep <= 0.0 or z_width <= 0.0:
+            raise ValueError("Persistence timescales and transition width must be positive.")
+
+        w = 0.5 * (1.0 + np.tanh((depths - z_trans) / z_width))
+        tau = tau_surface + (tau_deep - tau_surface) * w
+        return np.exp(-dt_days / tau)
+
+    @staticmethod
+    def _load_persistence_restart(
+        restart_file: str,
+        var: str,
+    ) -> tuple[np.ndarray, np.datetime64 | None]:
+        """Load the final time slice of ``{var}_anom_regrid`` from a previous analysis."""
+        anom_name = f"{var}_anom_regrid"
+        with xr.open_dataset(restart_file) as ds_res:
+            if anom_name not in ds_res:
+                raise KeyError(
+                    f"Restart variable {anom_name!r} not found in {restart_file!r}."
+                )
+            da = ds_res[anom_name]
+            time_dim = "time_counter" if "time_counter" in da.dims else "time"
+            last_slice = da.isel({time_dim: -1}).values.copy()
+            restart_time = None
+            if time_dim in ds_res.coords:
+                t_val = ds_res[time_dim].isel({time_dim: -1}).values
+                if np.issubdtype(np.asarray(t_val).dtype, np.datetime64):
+                    restart_time = np.datetime64(t_val)
+        return last_slice, restart_time
 
     @staticmethod
     def _align_climatology(
@@ -801,6 +857,7 @@ class KrigingRegridder(Regridder):
         # Identify unique analysis times:
         times = np.unique(prof_times)
         n_lev = ds_mdl["lev"].size
+        depths = ds_mdl["depth"].values
 
         # Initialise output Dataset:
         ds_out = xr.Dataset()
@@ -834,6 +891,13 @@ class KrigingRegridder(Regridder):
                     },
                 )
 
+            restart_anom = None
+            restart_time = None
+            if self._persistence is not None and self._persistence_restart_file is not None:
+                restart_anom, restart_time = self._load_persistence_restart(
+                    self._persistence_restart_file, var
+                )
+
             # Iterate over unique time-steps:
             for n in tqdm(range(len(times)),
                           desc="Interpolation Progress",
@@ -847,6 +911,24 @@ class KrigingRegridder(Regridder):
                 obs_j = prof_j[time_mask]
                 obs_i = prof_i[time_mask]
 
+                prev_anom = None
+                alpha_vec = None
+                if self._persistence is not None:
+                    if n > 0:
+                        prev_anom = ds_out[f"{var}_anom_regrid"].data[n - 1]
+                        if np.issubdtype(times.dtype, np.datetime64):
+                            dt_days = max(1.0, float((times[n] - times[n - 1]) / np.timedelta64(1, "D")))
+                        else:
+                            dt_days = float(self._persistence.get("dt_days", 30.0))
+                        alpha_vec = self._compute_persistence_alpha(depths, dt_days)
+                    elif restart_anom is not None:
+                        prev_anom = restart_anom
+                        if restart_time is not None and np.issubdtype(times.dtype, np.datetime64):
+                            dt_days = max(1.0, float((times[0] - restart_time) / np.timedelta64(1, "D")))
+                        else:
+                            dt_days = float(self._persistence.get("dt_days", 30.0))
+                        alpha_vec = self._compute_persistence_alpha(depths, dt_days)
+
                 # Perform Kriging interpolation at every vertical level (full depth):
                 for k in range(n_lev):
                     # Select profile values at chosen vertical level:
@@ -856,10 +938,19 @@ class KrigingRegridder(Regridder):
                     labels_k_flat = labels_k.ravel()
 
                     wet_k = ds_mdl["mask"][k, :, :].values
-                    out_k = np.ascontiguousarray(
-                        np.where(wet_k, 0.0, np.nan),
-                        dtype=ds_mdl[var].dtype,
-                    )
+                    if prev_anom is not None:
+                        bg_k = alpha_vec[k] * np.where(wet_k & np.isfinite(prev_anom[k]), prev_anom[k], 0.0)
+                        out_k = np.ascontiguousarray(
+                            np.where(wet_k, bg_k, np.nan),
+                            dtype=ds_mdl[var].dtype,
+                        )
+                    else:
+                        bg_k = None
+                        out_k = np.ascontiguousarray(
+                            np.where(wet_k, 0.0, np.nan),
+                            dtype=ds_mdl[var].dtype,
+                        )
+
                     if self._output_obs_weight:
                         weight_k = np.ascontiguousarray(
                             np.where(wet_k, 0.0, np.nan),
@@ -879,11 +970,14 @@ class KrigingRegridder(Regridder):
 
                             basin_coords = coords[obs_in_basin, :]
                             target_coords = grid_coords[target_mask]
+                            obs_vals = data[obs_in_basin]
+                            if bg_k is not None:
+                                obs_vals = obs_vals - bg_k[obs_j[obs_in_basin], obs_i[obs_in_basin]]
 
                             # Define R-tree configured with ECEF geodetic system:
                             mesh = pyinterp.RTree3D(spheroid=geographic.Spheroid())
                             # Add sparse synthetic profiles for this basin only:
-                            mesh.packing(basin_coords, data[obs_in_basin])
+                            mesh.packing(basin_coords, obs_vals)
 
                             # Perform Kriging interpolation onto this basin's wet grid points:
                             result, _ = pyinterp.kriging(
@@ -900,7 +994,7 @@ class KrigingRegridder(Regridder):
                                     **self._interp_kwargs
                                 )
                                 pass1_at_obs = np.where(np.isnan(pass1_at_obs), 0.0, pass1_at_obs)
-                                resid = data[obs_in_basin] - pass1_at_obs
+                                resid = obs_vals - pass1_at_obs
                                 mesh2 = pyinterp.RTree3D(spheroid=geographic.Spheroid())
                                 mesh2.packing(basin_coords, resid)
                                 res2, _ = pyinterp.kriging(
@@ -909,6 +1003,11 @@ class KrigingRegridder(Regridder):
                                     **self._pass2_interp_kwargs
                                 )
                                 result = result + np.where(np.isnan(res2), 0.0, res2)
+
+                            if bg_k is not None:
+                                result = bg_k.ravel()[target_mask] + np.where(
+                                    np.isnan(result), 0.0, result
+                                )
 
                             out_k.ravel()[target_mask] = result
 
